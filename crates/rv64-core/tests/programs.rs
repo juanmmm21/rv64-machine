@@ -59,20 +59,16 @@ fn sleeps_until_the_timer_and_delegates_interrupts() {
     let mut machine = machine("interrupts");
     assert_eq!(machine.run(BUDGET), Stop::Waiting);
     let mut waited = 0;
-    let wake = loop {
-        match machine.step() {
-            Event::Waiting => waited += 1,
-            event => break event,
-        }
-    };
+    while machine.step() == Event::Waiting {
+        waited += 1;
+    }
     assert!(waited > 100, "solo ha esperado {waited} pasos");
-    assert!(matches!(
-        wake,
-        Event::Trapped {
-            trap: Trap::Interrupt(Interrupt::MachineTimer),
-            ..
-        }
-    ));
+    // Despierta con las interrupciones apagadas: el trap llega al volver a encenderlas.
+    let trap = (0..10).find_map(|_| match machine.step() {
+        Event::Trapped { trap, .. } => Some(trap),
+        _ => None,
+    });
+    assert_eq!(trap, Some(Trap::Interrupt(Interrupt::MachineTimer)));
     assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
 }
 

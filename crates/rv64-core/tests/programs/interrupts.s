@@ -7,6 +7,7 @@ _start:
   la t0, machine_vectors
   ori t0, t0, 1
   csrw mtvec, t0
+  open_memory
   li s0, 0
 
   # Reloj: 50 tics desde ahora.
@@ -17,10 +18,15 @@ _start:
   sd s3, 0(s2)
   li t0, 1 << 7
   csrw mie, t0
-  csrsi mstatus, 1 << 3
+  # Se mira y se duerme con las interrupciones apagadas: si el reloj saltara entre las dos cosas,
+  # `wfi` se quedaría esperando un aviso que ya pasó. Despierta igual, y se atiende al encenderlas.
 1:
+  csrci mstatus, 1 << 3
+  bnez s0, 2f
   wfi
-  beqz s0, 1b
+  csrsi mstatus, 1 << 3
+  j 1b
+2:
   expect s0, 7, 1
   ld t0, 0(s1)
   sltu t0, t0, s3

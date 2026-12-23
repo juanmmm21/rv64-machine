@@ -8,6 +8,7 @@
 _start:
   la t0, machine_trap
   csrw mtvec, t0
+  open_memory
   # A S van: breakpoint (3), llamada desde U (8) y los fallos de página (12, 13 y 15).
   li t0, (1 << 3) | (1 << 8) | (1 << 12) | (1 << 13) | (1 << 15)
   csrw medeleg, t0
