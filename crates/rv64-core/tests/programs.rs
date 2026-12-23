@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use rv64_core::{
-    ElfImage, Event, Interrupt, Machine, MachineError, PowerOff, Privilege, Stop, Trap,
+    Disk, ElfImage, Event, Interrupt, Machine, MachineError, PowerOff, Privilege, Stop, Trap,
 };
 
 const RAM_SIZE: usize = 1 << 20;
@@ -108,6 +108,30 @@ fn skipping_to_the_timer_ends_the_wait() {
     assert_eq!(machine.run(BUDGET), Stop::Waiting);
     assert!(machine.skip_to_timer());
     assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
+}
+
+fn with_disk() -> Machine {
+    let mut machine = machine("disk");
+    let mut image = vec![0; 1024];
+    image[0] = b'>';
+    machine.bus.insert_disk(Disk::new(image));
+    machine
+}
+
+#[test]
+fn saves_to_the_disk_and_reads_it_back() {
+    let mut machine = with_disk();
+    assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
+    assert_eq!(machine.bus.take_output(), b">abc");
+    let disk = machine.bus.disk().unwrap();
+    assert_eq!(disk.after_power_cut()[512], b'c');
+    assert!(disk.after_power_cut() == disk.contents());
+}
+
+#[test]
+fn an_empty_slot_is_not_a_disk() {
+    let mut machine = machine("disk");
+    assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Failure(1)));
 }
 
 #[test]

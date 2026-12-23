@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::bus::Devices;
 use crate::hart::Hart;
 use crate::machine::{Event, Machine, Stop};
+use crate::memory::Memory;
 
 /// Lo más que hay que repetir para volver a un paso.
 const STEPS_PER_CHECKPOINT: u64 = 1_000_000;
@@ -23,6 +24,10 @@ enum External {
     Clock(u64),
 }
 
+/// Las páginas que han cambiado desde la foto anterior. La primera foto tiene todas las que no están
+/// a cero.
+type Pages = BTreeMap<usize, Box<[u8]>>;
+
 #[derive(Clone, Debug)]
 struct Checkpoint {
     step: u64,
@@ -30,9 +35,8 @@ struct Checkpoint {
     devices: Devices,
     /// Cuánto se había escrito en la terminal.
     printed: usize,
-    /// Las páginas que han cambiado desde la foto anterior. La primera foto tiene todas las que
-    /// no están a cero.
-    pages: BTreeMap<usize, Box<[u8]>>,
+    ram: Pages,
+    disk: Pages,
 }
 
 #[derive(Clone, Debug)]
@@ -188,16 +192,17 @@ impl Timeline {
 
     /// Solo desde el último paso conocido.
     fn take_checkpoint(&mut self) {
-        let pages = self.machine.bus.take_written_pages();
+        let bus = &mut self.machine.bus;
+        let ram = changed_pages(&mut bus.ram);
+        let disk = bus.disk.as_mut();
+        let disk = disk.map_or_else(Pages::new, |disk| changed_pages(&mut disk.contents));
         self.checkpoints.push_back(Checkpoint {
             step: self.machine.steps,
             hart: self.machine.hart.clone(),
             devices: self.machine.bus.devices(),
             printed: self.printed.len(),
-            pages: pages
-                .into_iter()
-                .map(|page| (page, self.machine.bus.page(page).into()))
-                .collect(),
+            ram,
+            disk,
         });
         if self.checkpoints.len() > CHECKPOINTS {
             self.forget_oldest();
@@ -210,8 +215,10 @@ impl Timeline {
             return;
         };
         if let Some(first) = self.checkpoints.front_mut() {
-            for (page, contents) in oldest.pages {
-                first.pages.entry(page).or_insert(contents);
+            for (older, newer) in [(oldest.ram, &mut first.ram), (oldest.disk, &mut first.disk)] {
+                for (page, contents) in older {
+                    newer.entry(page).or_insert(contents);
+                }
             }
             let start = first.step;
             self.externals.retain(|(at, _)| *at >= start);
@@ -219,22 +226,13 @@ impl Timeline {
     }
 
     fn restore(&mut self, target: usize) {
-        // Solo puede ser distinto lo que se ha escrito entre una foto y otra, y desde la última.
-        let mut changed: BTreeSet<usize> =
-            self.machine.bus.take_written_pages().into_iter().collect();
-        let between = self.base.min(target) + 1..=self.base.max(target);
-        for checkpoint in self.checkpoints.range(between) {
-            changed.extend(checkpoint.pages.keys());
-        }
-        for page in changed {
-            let contents = self
-                .checkpoints
-                .range(..=target)
-                .rev()
-                .find_map(|checkpoint| checkpoint.pages.get(&page));
-            self.machine
-                .bus
-                .restore_page(page, contents.map(|contents| &**contents));
+        let bus = &mut self.machine.bus;
+        restore_pages(&mut bus.ram, &self.checkpoints, self.base, target, |at| {
+            &at.ram
+        });
+        if let Some(disk) = &mut bus.disk {
+            let disk = &mut disk.contents;
+            restore_pages(disk, &self.checkpoints, self.base, target, |at| &at.disk);
         }
         let checkpoint = &self.checkpoints[target];
         self.machine.hart = checkpoint.hart.clone();
@@ -242,6 +240,34 @@ impl Timeline {
         self.machine.steps = checkpoint.step;
         self.printed.truncate(checkpoint.printed);
         self.base = target;
+    }
+}
+
+fn changed_pages(memory: &mut Memory) -> Pages {
+    let written = memory.take_written_pages();
+    written
+        .into_iter()
+        .map(|page| (page, memory.page(page).into()))
+        .collect()
+}
+
+/// Deja la memoria como en la foto `target`, viniendo de la foto `base` y lo escrito desde ella.
+fn restore_pages(
+    memory: &mut Memory,
+    checkpoints: &VecDeque<Checkpoint>,
+    base: usize,
+    target: usize,
+    pages: impl Fn(&Checkpoint) -> &Pages,
+) {
+    // Solo puede ser distinto lo que se ha escrito entre una foto y otra, y desde la última.
+    let mut changed: BTreeSet<usize> = memory.take_written_pages().into_iter().collect();
+    for checkpoint in checkpoints.range(base.min(target) + 1..=base.max(target)) {
+        changed.extend(pages(checkpoint).keys());
+    }
+    for page in changed {
+        let mut earlier = checkpoints.range(..=target).rev();
+        let contents = earlier.find_map(|checkpoint| pages(checkpoint).get(&page));
+        memory.restore_page(page, contents.map(|contents| &**contents));
     }
 }
 
@@ -258,6 +284,7 @@ fn apply(machine: &mut Machine, external: &External) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::Disk;
     use crate::elf::ElfImage;
     use crate::machine::PowerOff;
 
@@ -273,7 +300,8 @@ mod tests {
         let state = |timeline: &Timeline| {
             let machine = &timeline.machine;
             let devices = machine.bus.devices();
-            format!("{} {:?} {devices:?}", machine.steps, machine.hart)
+            let disk = machine.bus.disk().map(|disk| disk.contents());
+            format!("{} {:?} {devices:?} {disk:?}", machine.steps, machine.hart)
         };
         assert_eq!(state(timeline), state(expected));
         assert!(
@@ -325,6 +353,34 @@ mod tests {
         }
         timeline.go_to(u64::MAX);
         assert_same(&timeline, &finished);
+    }
+
+    #[test]
+    fn the_disk_goes_back_too() {
+        let mut machine = Machine::new(RAM);
+        let program = include_bytes!("../tests/programs/disk.elf");
+        machine.load(&ElfImage::parse(program).unwrap()).unwrap();
+        machine.bus.insert_disk(Disk::new(vec![b'>'; 9000]));
+        let mut timeline = Timeline::new(machine);
+        let mut moments = vec![timeline.clone()];
+        while timeline.run(150, |_, _| {}) == Stop::Budget {
+            // Con fotos cada poco, para pasar por muchas.
+            timeline.take_checkpoint();
+            moments.push(timeline.clone());
+        }
+        assert_eq!(timeline.printed(), b">abc");
+        assert!(moments.len() > 5);
+        let count = moments.len();
+        for index in (0..count).rev().chain(0..count).step_by(3) {
+            timeline.go_to(moments[index].machine.steps);
+            assert_same(&timeline, &moments[index]);
+        }
+        // Al olvidar lo más antiguo, el disco del principio pasa a la foto siguiente.
+        timeline.go_to(u64::MAX);
+        timeline.forget_oldest();
+        timeline.base -= 1;
+        timeline.go_to(moments[1].machine.steps);
+        assert_same(&timeline, &moments[1]);
     }
 
     #[test]
