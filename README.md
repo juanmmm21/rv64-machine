@@ -26,7 +26,7 @@ It is a library first. The machine is a plain value: it can be stepped one instr
 ## How it is tested
 
 - **The official [riscv-tests](https://github.com/riscv-software-src/riscv-tests)**: 111 programs covering the base integer set, multiply and divide, atomics, compressed instructions, and machine and supervisor modes. One upstream test, `rv64mi-pmpaddr`, is left out because it assumes physical memory protection, which is optional and not implemented.
-- **Programs of its own** for what those do not check: which mode a trap came from and what is restored on return, a user program denied access to kernel memory, sleeping until a timer interrupt, and delegated software interrupts.
+- **Programs of its own** for what those do not check: which mode a trap came from and what is restored on return, a user program denied access to kernel memory, sleeping until a timer or a key press, the supervisor timer, and delegated software interrupts.
 
 Those programs also run on QEMU: `scripts/compare-with-qemu.sh` checks that both machines print the same and end the same way.
 
@@ -34,9 +34,10 @@ The test programs are committed as ELF files, so running the tests needs no RISC
 
 ## The machine
 
-- **Hart:** RV64IMAC with Zicsr and Zifencei; M, S and U modes.
+- **Hart:** RV64IMAC with Zicsr, Zifencei and Sstc (a timer of its own for supervisor mode); M, S and U modes.
 - **RAM:** from `0x8000_0000`, 128 MiB by default.
-- **UART:** 16550-compatible serial port at `0x1000_0000`, polled.
+- **UART:** 16550-compatible serial port at `0x1000_0000`, polled or interrupt-driven.
+- **PLIC:** external interrupts for machine and supervisor mode at `0x0c00_0000`.
 - **CLINT:** timer, comparator and software interrupt at `0x0200_0000`.
 - **Finisher:** power-off device at `0x0010_0000`, with an exit code.
 
@@ -69,7 +70,7 @@ let mut machine = Machine::new(128 << 20);
 machine.load(&ElfImage::parse(&file)?)?;
 
 if machine.run(1_000_000) == Stop::PoweredOff(PowerOff::Success) {
-    print!("{}", String::from_utf8_lossy(&machine.bus.uart.take_output()));
+    print!("{}", String::from_utf8_lossy(&machine.bus.take_output()));
 }
 ```
 
@@ -87,7 +88,7 @@ rv64-machine/
 │   │   │   ├── csr.rs         control registers and their access rules
 │   │   │   ├── mmu.rs         Sv39 translation
 │   │   │   ├── bus.rs         physical memory map
-│   │   │   ├── uart.rs, clint.rs
+│   │   │   ├── uart.rs, plic.rs, clint.rs
 │   │   │   └── elf.rs         executable loader
 │   │   └── tests/        riscv-tests, own programs, decoder comparison
 │   └── rv64-cli/         the `rv64` command
