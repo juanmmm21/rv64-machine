@@ -1,0 +1,115 @@
+# rv64-machine
+
+An RV64 computer in Rust, complete enough to boot an operating system: privilege modes, virtual memory, traps, timers and a serial port, with no dependencies beyond an error-derive macro.
+
+It is the hardware of **Vitrine**, a computer built from scratch to be looked into.
+
+## What it is
+
+rv64-machine runs RISC-V ELF programs built for bare metal. It emulates one RV64IMAC hart and the devices around it, at the same addresses as QEMU's `virt` board, so a kernel written for one can be tried on the other.
+
+```console
+$ rv64 crates/rv64-core/tests/programs/hello.elf
+hello from rv64-machine
+```
+
+It is a library first. The machine is a plain value: it can be stepped one instruction at a time, inspected, cloned and resumed.
+
+## What makes it interesting
+
+- **The privileged half of RISC-V, not just the instructions.** Machine, supervisor and user modes, trap delegation, direct and vectored handlers, interrupt priorities, and the rules on who may touch each control register.
+- **Sv39 virtual memory.** Three-level page tables with 4 KiB, 2 MiB and 1 GiB pages, user and supervisor isolation, `SUM`, `MXR` and `MPRV`, and accessed and dirty bits updated by the machine. An access that crosses two pages checks both before writing anything.
+- **Deterministic by design.** Time comes from executed steps, never from the host's clock, and there are no threads. A copy of the machine follows exactly the same path as the original, which is what makes stepping back possible.
+- **Two decoders that must agree.** Every possible 16-bit encoding is compared with the decoder of [rvscope](https://github.com/juanmmm21/rvscope), written separately from an instruction table.
+- **It never trusts its input.** The ELF loader checks every offset; truncated and corrupted files are errors, never panics. Unsafe code is forbidden across the workspace.
+
+## How it is tested
+
+- **The official [riscv-tests](https://github.com/riscv-software-src/riscv-tests)**: 111 programs covering the base integer set, multiply and divide, atomics, compressed instructions, and machine and supervisor modes. One upstream test, `rv64mi-pmpaddr`, is left out because it assumes physical memory protection, which is optional and not implemented.
+- **Programs of its own** for what those do not check: which mode a trap came from and what is restored on return, a user program denied access to kernel memory, sleeping until a timer interrupt, and delegated software interrupts.
+
+The test programs are committed as ELF files, so running the tests needs no RISC-V toolchain.
+
+## The machine
+
+- **Hart:** RV64IMAC with Zicsr and Zifencei; M, S and U modes.
+- **RAM:** from `0x8000_0000`, 128 MiB by default.
+- **UART:** 16550-compatible serial port at `0x1000_0000`, polled.
+- **CLINT:** timer, comparator and software interrupt at `0x0200_0000`.
+- **Finisher:** power-off device at `0x0010_0000`, with an exit code.
+
+There is no floating point and no physical memory protection; the PMP registers read as zero.
+
+## Usage
+
+```bash
+cargo build --release
+./target/release/rv64 --stats crates/rv64-core/tests/programs/primes.elf
+```
+
+Standard input and output are the serial port. `--traps` prints every trap with its cause, address and the mode that handles it:
+
+```console
+$ rv64 --traps crates/rv64-core/tests/programs/traps.elf
+[60] Exception(Breakpoint(800000ec)) at 0x800000ec -> Supervisor
+[97] Exception(EnvironmentCall(User)) at 0x1002 -> Supervisor
+[121] Exception(LoadPageFault(80000000)) at 0x100e -> Supervisor
+[139] Exception(EnvironmentCall(Supervisor)) at 0x80000298 -> Machine
+```
+
+As a library:
+
+```rust
+use rv64_core::{ElfImage, Machine, PowerOff, Stop};
+
+let file = std::fs::read("kernel.elf")?;
+let mut machine = Machine::new(128 << 20);
+machine.load(&ElfImage::parse(&file)?)?;
+
+if machine.run(1_000_000) == Stop::PoweredOff(PowerOff::Success) {
+    print!("{}", String::from_utf8_lossy(&machine.bus.uart.take_output()));
+}
+```
+
+## Architecture
+
+```text
+rv64-machine/
+├── crates/
+│   ├── rv64-core/        the machine
+│   │   ├── src/
+│   │   │   ├── machine.rs     hart, memory and clock together; step and run
+│   │   │   ├── hart.rs        registers, fetch, memory accesses, trap entry and return
+│   │   │   ├── execute.rs     instruction semantics
+│   │   │   ├── compressed.rs  16-bit instructions expanded to 32
+│   │   │   ├── csr.rs         control registers and their access rules
+│   │   │   ├── mmu.rs         Sv39 translation
+│   │   │   ├── bus.rs         physical memory map
+│   │   │   ├── uart.rs, clint.rs
+│   │   │   └── elf.rs         executable loader
+│   │   └── tests/        riscv-tests, own programs, decoder comparison
+│   └── rv64-cli/         the `rv64` command
+├── docs/decisions/       architecture decision records (in Spanish)
+└── scripts/              rebuild the test programs
+```
+
+## Development
+
+Rust 1.88 or newer is enough to build and test:
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Rebuilding the test programs uses rustc's own assembler:
+
+```bash
+rustup target add riscv64imac-unknown-none-elf
+scripts/build-programs.sh
+scripts/build-riscv-tests.sh <path to a riscv-tests checkout>   # also needs gcc as preprocessor
+```
+
+## License
+
+MIT. The compiled riscv-tests keep their own license, next to them.
