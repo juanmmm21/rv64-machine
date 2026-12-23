@@ -2,7 +2,8 @@
 //! que el mismo núcleo arranque en los dos sitios.
 
 use crate::clint::{CLINT_BASE, CLINT_SIZE, Clint};
-use crate::uart::{UART_BASE, UART_SIZE, Uart};
+use crate::plic::{PLIC_BASE, PLIC_SIZE, Plic};
+use crate::uart::{UART_BASE, UART_SIZE, UART_SOURCE, Uart};
 
 pub const RAM_BASE: u64 = 0x8000_0000;
 /// Dispositivo de apagado (`sifive_test` en QEMU).
@@ -16,7 +17,8 @@ pub struct AccessFault;
 #[derive(Clone, Debug)]
 pub struct Bus {
     ram: Vec<u8>,
-    pub uart: Uart,
+    uart: Uart,
+    plic: Plic,
     pub clint: Clint,
     /// Última palabra escrita en el dispositivo de apagado.
     pub finisher: Option<u32>,
@@ -27,6 +29,7 @@ impl Bus {
         Bus {
             ram: vec![0; ram_size],
             uart: Uart::default(),
+            plic: Plic::default(),
             clint: Clint::default(),
             finisher: None,
         }
@@ -55,6 +58,22 @@ impl Bus {
         Ok(())
     }
 
+    /// Encola bytes en el puerto serie, como si se hubieran tecleado.
+    pub fn push_input(&mut self, bytes: &[u8]) {
+        self.uart.push_input(bytes);
+        self.plic.set_level(UART_SOURCE, self.uart.interrupting());
+    }
+
+    /// Se lleva lo que el programa ha escrito por el puerto serie desde la última llamada.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.uart.take_output()
+    }
+
+    /// Bits de `mip` que ponen los dispositivos.
+    pub fn pending(&self) -> u64 {
+        self.clint.pending() | self.plic.pending()
+    }
+
     pub fn is_ram(&self, address: u64, size: u64) -> bool {
         self.ram_range(address, size as usize).is_some()
     }
@@ -65,19 +84,33 @@ impl Bus {
             bytes[..size as usize].copy_from_slice(&self.ram[range]);
             return Ok(u64::from_le_bytes(bytes));
         }
+        self.load_device(address, size)
+    }
+
+    /// Aparte y sin integrar: casi todos los accesos son a la RAM, y con los dispositivos dentro el
+    /// compilador deja de integrar `load` en la ejecución y la máquina va a la mitad de velocidad.
+    #[inline(never)]
+    fn load_device(&mut self, address: u64, size: u64) -> Result<u64, AccessFault> {
         // Los registros de los dispositivos no se pueden leer a medias.
         if !address.is_multiple_of(size) {
             return Err(AccessFault);
         }
         if let Some(offset) = offset_in(address, UART_BASE, UART_SIZE) {
-            return if size == 1 {
-                Ok(u64::from(self.uart.read(offset)))
-            } else {
-                Err(AccessFault)
-            };
+            if size != 1 {
+                return Err(AccessFault);
+            }
+            let value = self.uart.read(offset);
+            self.plic.set_level(UART_SOURCE, self.uart.interrupting());
+            return Ok(u64::from(value));
         }
         if let Some(offset) = offset_in(address, CLINT_BASE, CLINT_SIZE) {
             return Ok(self.clint.read(offset, size));
+        }
+        if let Some(offset) = offset_in(address, PLIC_BASE, PLIC_SIZE) {
+            if size != 4 {
+                return Err(AccessFault);
+            }
+            return Ok(u64::from(self.plic.read(offset)));
         }
         if offset_in(address, FINISHER_BASE, FINISHER_SIZE).is_some() {
             return Ok(0);
@@ -90,6 +123,11 @@ impl Bus {
             self.ram[range].copy_from_slice(&value.to_le_bytes()[..size as usize]);
             return Ok(());
         }
+        self.store_device(address, size, value)
+    }
+
+    #[inline(never)]
+    fn store_device(&mut self, address: u64, size: u64, value: u64) -> Result<(), AccessFault> {
         if !address.is_multiple_of(size) {
             return Err(AccessFault);
         }
@@ -98,10 +136,18 @@ impl Bus {
                 return Err(AccessFault);
             }
             self.uart.write(offset, value as u8);
+            self.plic.set_level(UART_SOURCE, self.uart.interrupting());
             return Ok(());
         }
         if let Some(offset) = offset_in(address, CLINT_BASE, CLINT_SIZE) {
             self.clint.write(offset, size, value);
+            return Ok(());
+        }
+        if let Some(offset) = offset_in(address, PLIC_BASE, PLIC_SIZE) {
+            if size != 4 {
+                return Err(AccessFault);
+            }
+            self.plic.write(offset, value as u32);
             return Ok(());
         }
         if address == FINISHER_BASE && size == 4 {

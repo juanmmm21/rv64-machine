@@ -38,6 +38,7 @@ pub mod address {
     pub const SCAUSE: u16 = 0x142;
     pub const STVAL: u16 = 0x143;
     pub const SIP: u16 = 0x144;
+    pub const STIMECMP: u16 = 0x14d;
     pub const SATP: u16 = 0x180;
     pub const MSTATUS: u16 = 0x300;
     pub const MISA: u16 = 0x301;
@@ -88,6 +89,9 @@ const ALL_INTERRUPTS: u64 = SUPERVISOR_INTERRUPTS
 /// Las excepciones que M puede ceder a S: todas menos la llamada desde el propio modo M.
 const DELEGABLE_EXCEPTIONS: u64 = 0xb3ff;
 
+/// Deja que S tenga su propio comparador de reloj.
+const MENVCFG_STCE: u64 = 1 << 63;
+
 /// `cycle`, `time` e `instret`.
 const COUNTERS: u64 = 0b111;
 
@@ -117,6 +121,8 @@ pub struct Csrs {
     pub(crate) scause: u64,
     pub(crate) stval: u64,
     pub(crate) satp: u64,
+    /// Comparador del reloj propio de S (extensión Sstc).
+    stimecmp: u64,
     pub(crate) mcycle: u64,
     pub(crate) minstret: u64,
     /// La instrucción en curso ha escrito `minstret`, y entonces no se cuenta a sí misma.
@@ -147,6 +153,7 @@ impl Default for Csrs {
             scause: 0,
             stval: 0,
             satp: 0,
+            stimecmp: u64::MAX,
             mcycle: 0,
             minstret: 0,
             minstret_written: false,
@@ -174,7 +181,25 @@ impl Csrs {
     }
 
     pub fn pending(&self, devices: DeviceLines) -> u64 {
-        self.mip | devices.pending
+        let mut pending = self.mip | devices.pending;
+        // Con Sstc, la interrupción de reloj de S la decide el comparador y no el software.
+        if self.supervisor_timer_enabled() {
+            pending &= !Interrupt::SupervisorTimer.mask();
+            if devices.time >= self.stimecmp {
+                pending |= Interrupt::SupervisorTimer.mask();
+            }
+        }
+        pending
+    }
+
+    fn supervisor_timer_enabled(&self) -> bool {
+        self.menvcfg & MENVCFG_STCE != 0
+    }
+
+    /// Cuándo salta el reloj de S, si está en uso y puede despertar al hart.
+    pub(crate) fn supervisor_deadline(&self) -> Option<u64> {
+        let listening = self.mie & Interrupt::SupervisorTimer.mask() != 0;
+        (self.supervisor_timer_enabled() && listening).then_some(self.stimecmp)
     }
 
     /// Número de página de la tabla raíz, si la traducción está activa.
@@ -199,6 +224,12 @@ impl Csrs {
         }
         if csr == address::SATP && privilege == Privilege::Supervisor && self.status(status::TVM) {
             return Err(IllegalCsr);
+        }
+        if csr == address::STIMECMP && privilege != Privilege::Machine {
+            let time_allowed = self.mcounteren & 1 << (address::TIME - address::CYCLE) != 0;
+            if !(self.supervisor_timer_enabled() && time_allowed) {
+                return Err(IllegalCsr);
+            }
         }
         if (address::CYCLE..=address::INSTRET).contains(&csr) {
             let bit = 1 << (csr - address::CYCLE);
@@ -232,6 +263,7 @@ impl Csrs {
             address::SCAUSE => self.scause,
             address::STVAL => self.stval,
             address::SIP => self.pending(devices) & self.mideleg,
+            address::STIMECMP => self.stimecmp,
             address::SATP => self.satp,
             address::MSTATUS => self.mstatus,
             address::MISA => MISA,
@@ -285,6 +317,7 @@ impl Csrs {
                     self.mideleg & Interrupt::SupervisorSoftware.mask(),
                 );
             }
+            address::STIMECMP => self.stimecmp = value,
             address::SATP => {
                 let mode = value >> SATP_MODE_SHIFT;
                 // Un modo que no existe deja el registro entero como estaba.
@@ -304,7 +337,7 @@ impl Csrs {
             address::MIE => self.mie = value & ALL_INTERRUPTS,
             address::MTVEC => write_vector(&mut self.mtvec, value),
             address::MCOUNTEREN => self.mcounteren = value & COUNTERS,
-            address::MENVCFG => self.menvcfg = value & 1,
+            address::MENVCFG => self.menvcfg = value & (MENVCFG_STCE | 1),
             address::MCOUNTINHIBIT => self.mcountinhibit = value & 0b101,
             address::MSCRATCH => self.mscratch = value,
             address::MEPC => self.mepc = value & !1,

@@ -14,11 +14,12 @@ mod execute;
 pub mod hart;
 pub mod machine;
 pub mod mmu;
+pub mod plic;
 pub mod trap;
 pub mod uart;
 
 pub use bus::{Bus, RAM_BASE};
 pub use elf::{ElfError, ElfImage};
 pub use hart::Hart;
-pub use machine::{Event, Machine, MachineError, PowerOff, Stop};
+pub use machine::{Event, Machine, MachineError, PowerOff, Stop, TICKS_PER_SECOND};
 pub use trap::{Exception, Interrupt, Privilege, Trap};

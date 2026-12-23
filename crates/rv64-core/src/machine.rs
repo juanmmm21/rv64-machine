@@ -5,11 +5,14 @@ use thiserror::Error;
 use crate::bus::{Bus, RAM_BASE};
 use crate::elf::ElfImage;
 use crate::hart::{Hart, Outcome};
-use crate::trap::Trap;
+use crate::trap::{Interrupt, Trap};
 
 /// Pasos del hart por cada tic de `mtime`. El tiempo sale de lo ejecutado y no del reloj del
 /// anfitrión, para que dos ejecuciones iguales pasen por los mismos estados (ADR 0003).
 const STEPS_PER_TICK: u64 = 10;
+
+/// Frecuencia de `mtime` que esperan los programas: la de la placa `virt` de QEMU.
+pub const TICKS_PER_SECOND: u64 = 10_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum MachineError {
@@ -129,15 +132,33 @@ impl Machine {
         }
     }
 
+    /// Tics que faltan para la próxima interrupción de reloj que puede despertar al hart.
+    pub fn ticks_until_timer(&self) -> Option<u64> {
+        let clint = &self.bus.clint;
+        let machine_listening = self.hart.csrs.mie & Interrupt::MachineTimer.mask() != 0;
+        let machine = machine_listening.then_some(clint.mtimecmp);
+        [machine, self.hart.csrs.supervisor_deadline()]
+            .into_iter()
+            .flatten()
+            // El valor máximo es la forma habitual de no pedir ninguna.
+            .filter(|deadline| *deadline != u64::MAX)
+            .min()
+            .map(|deadline| deadline.saturating_sub(clint.mtime))
+    }
+
     /// Adelanta el reloj hasta la próxima interrupción programada, para no gastar pasos en
     /// esperar. Devuelve `false` si no hay ninguna que pueda despertar al hart.
     pub fn skip_to_timer(&mut self) -> bool {
-        let timer_enabled = self.hart.csrs.mie & crate::Interrupt::MachineTimer.mask() != 0;
-        let clint = &mut self.bus.clint;
-        if !timer_enabled || clint.mtimecmp == u64::MAX {
+        let Some(ticks) = self.ticks_until_timer() else {
             return false;
-        }
-        clint.mtime = clint.mtime.max(clint.mtimecmp);
+        };
+        self.bus.clint.mtime += ticks;
         true
+    }
+
+    /// Si algo que llegue de un dispositivo, como una tecla, puede despertar al hart.
+    pub fn listens_to_devices(&self) -> bool {
+        let external = Interrupt::MachineExternal.mask() | Interrupt::SupervisorExternal.mask();
+        self.hart.csrs.mie & external != 0
     }
 }

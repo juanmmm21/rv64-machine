@@ -2,11 +2,11 @@
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-use rv64_core::{ElfImage, Event, Machine, PowerOff, Stop};
+use rv64_core::{ElfImage, Event, Machine, PowerOff, Stop, TICKS_PER_SECOND};
 
 const USAGE: &str = "Usage: rv64 [options] <program.elf>
 
@@ -104,6 +104,27 @@ fn run_chunk(machine: &mut Machine, budget: u64, show_traps: bool) -> Stop {
     Stop::Budget
 }
 
+/// Espera con la máquina dormida: hasta que haya entrada o toque el reloj, lo que llegue antes. Si
+/// ya no puede llegar entrada, no hay por qué esperar de verdad y se adelanta el reloj.
+fn sleep(machine: &mut Machine, input: &Receiver<Vec<u8>>) -> Result<(), String> {
+    let ticks = machine.ticks_until_timer();
+    let received = match ticks {
+        _ if !machine.listens_to_devices() => Err(RecvTimeoutError::Disconnected),
+        Some(ticks) => {
+            let whole = Duration::from_secs(ticks / TICKS_PER_SECOND);
+            let rest = ticks % TICKS_PER_SECOND * 1_000_000_000 / TICKS_PER_SECOND;
+            input.recv_timeout(whole + Duration::from_nanos(rest))
+        }
+        None => input.recv().map_err(|_| RecvTimeoutError::Disconnected),
+    };
+    match received {
+        Ok(bytes) => machine.bus.push_input(&bytes),
+        Err(_) if machine.skip_to_timer() => {}
+        Err(_) => return Err("the machine is asleep and nothing can wake it".into()),
+    }
+    Ok(())
+}
+
 fn run(options: &Options) -> Result<ExitCode, String> {
     let file =
         fs::read(&options.program).map_err(|error| format!("{}: {error}", options.program))?;
@@ -116,11 +137,11 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     let started = Instant::now();
     let code = loop {
         while let Ok(bytes) = input.try_recv() {
-            machine.bus.uart.push_input(&bytes);
+            machine.bus.push_input(&bytes);
         }
         let budget = CHUNK.min(options.max_steps - machine.steps());
         let stop = run_chunk(&mut machine, budget, options.traps);
-        let output = machine.bus.uart.take_output();
+        let output = machine.bus.take_output();
         if !output.is_empty() {
             stdout
                 .write_all(&output)
@@ -133,9 +154,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
                 eprintln!("rv64: the program failed with code {code}");
                 break ExitCode::FAILURE;
             }
-            Stop::Waiting if !machine.skip_to_timer() => {
-                return Err("the machine is asleep and nothing can wake it".into());
-            }
+            Stop::Waiting => sleep(&mut machine, &input)?,
             Stop::Budget if machine.steps() >= options.max_steps => {
                 return Err(format!(
                     "stopped after {} steps at pc {:#x}",
@@ -143,7 +162,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
                     machine.hart.pc
                 ));
             }
-            Stop::Waiting | Stop::Budget => {}
+            Stop::Budget => {}
         }
     };
     if options.stats {

@@ -314,6 +314,6 @@ fn split(physical: u64, next_physical: u64, first: u64, index: u64) -> (u64, boo
 pub(crate) fn lines(bus: &Bus) -> DeviceLines {
     DeviceLines {
         time: bus.clint.mtime,
-        pending: bus.clint.pending(),
+        pending: bus.pending(),
     }
 }

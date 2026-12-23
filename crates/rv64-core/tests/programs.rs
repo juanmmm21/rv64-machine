@@ -27,16 +27,16 @@ fn machine(name: &str) -> Machine {
 fn prints_through_the_serial_port_and_powers_off() {
     let mut machine = machine("hello");
     assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
-    assert_eq!(machine.bus.uart.take_output(), b"hello from rv64-machine\n");
+    assert_eq!(machine.bus.take_output(), b"hello from rv64-machine\n");
 }
 
 #[test]
 fn reads_what_is_typed() {
     let mut machine = machine("echo");
     assert_eq!(machine.run(100), Stop::Budget);
-    machine.bus.uart.push_input(b"hola.nada");
+    machine.bus.push_input(b"hola.nada");
     assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
-    assert_eq!(machine.bus.uart.take_output(), b"hola");
+    assert_eq!(machine.bus.take_output(), b"hola");
 }
 
 #[test]
@@ -70,6 +70,36 @@ fn sleeps_until_the_timer_and_delegates_interrupts() {
     });
     assert_eq!(trap, Some(Trap::Interrupt(Interrupt::MachineTimer)));
     assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
+}
+
+#[test]
+fn a_key_wakes_the_machine_through_the_plic() {
+    let mut machine = machine("keyboard");
+    assert_eq!(machine.run(BUDGET), Stop::Waiting);
+    assert!(machine.listens_to_devices());
+    assert!(!machine.skip_to_timer(), "no hay ningún reloj programado");
+    machine.bus.push_input(b"ho");
+    assert_eq!(machine.run(BUDGET), Stop::Waiting);
+    assert_eq!(machine.bus.take_output(), b"ho");
+    machine.bus.push_input(b"la.");
+    assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
+    assert_eq!(machine.bus.take_output(), b"la");
+}
+
+#[test]
+fn the_supervisor_has_its_own_timer() {
+    let mut machine = machine("supervisor-timer");
+    let mut ticks = 0;
+    loop {
+        match machine.run(BUDGET) {
+            Stop::Waiting => {
+                assert!(machine.skip_to_timer());
+                ticks += 1;
+            }
+            stop => break assert_eq!(stop, Stop::PoweredOff(PowerOff::Success)),
+        }
+    }
+    assert_eq!(ticks, 3);
 }
 
 #[test]
