@@ -20,6 +20,7 @@ It is a library first. The machine is a plain value: it can be stepped one instr
 - **The privileged half of RISC-V, not just the instructions.** Machine, supervisor and user modes, trap delegation, direct and vectored handlers, interrupt priorities, and the rules on who may touch each control register.
 - **Sv39 virtual memory.** Three-level page tables with 4 KiB, 2 MiB and 1 GiB pages, user and supervisor isolation, `SUM`, `MXR` and `MPRV`, and accessed and dirty bits updated by the machine. An access that crosses two pages checks both before writing anything.
 - **Deterministic by design.** Time comes from executed steps, never from the host's clock, and there are no threads. A copy of the machine follows exactly the same path as the original, which is what makes stepping back possible.
+- **It goes backwards.** `Timeline` takes the machine to any recent step, exactly: it saves the pages that change every million steps, notes what came from outside, and replays the rest. Running forwards costs the same with it.
 - **Two decoders that must agree.** Every possible 16-bit encoding is compared with the decoder of [rvscope](https://github.com/juanmmm21/rvscope), written separately from an instruction table.
 - **It never trusts its input.** The ELF loader checks every offset; truncated and corrupted files are errors, never panics. Unsafe code is forbidden across the workspace.
 
@@ -82,6 +83,7 @@ rv64-machine/
 │   ├── rv64-core/        the machine
 │   │   ├── src/
 │   │   │   ├── machine.rs     hart, memory and clock together; step and run
+│   │   │   ├── timeline.rs    going back to any recent step
 │   │   │   ├── hart.rs        registers, fetch, memory accesses, trap entry and return
 │   │   │   ├── execute.rs     instruction semantics
 │   │   │   ├── compressed.rs  16-bit instructions expanded to 32
