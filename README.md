@@ -28,6 +28,8 @@ It is a library first. The machine is a plain value: it can be stepped one instr
 - **The official [riscv-tests](https://github.com/riscv-software-src/riscv-tests)**: 111 programs covering the base integer set, multiply and divide, atomics, compressed instructions, and machine and supervisor modes. One upstream test, `rv64mi-pmpaddr`, is left out because it assumes physical memory protection, which is optional and not implemented.
 - **Programs of its own** for what those do not check: which mode a trap came from and what is restored on return, a user program denied access to kernel memory, sleeping until a timer interrupt, and delegated software interrupts.
 
+Those programs also run on QEMU: `scripts/compare-with-qemu.sh` checks that both machines print the same and end the same way.
+
 The test programs are committed as ELF files, so running the tests needs no RISC-V toolchain.
 
 ## The machine
@@ -51,10 +53,10 @@ Standard input and output are the serial port. `--traps` prints every trap with 
 
 ```console
 $ rv64 --traps crates/rv64-core/tests/programs/traps.elf
-[60] Exception(Breakpoint(800000ec)) at 0x800000ec -> Supervisor
-[97] Exception(EnvironmentCall(User)) at 0x1002 -> Supervisor
-[121] Exception(LoadPageFault(80000000)) at 0x100e -> Supervisor
-[139] Exception(EnvironmentCall(Supervisor)) at 0x80000298 -> Machine
+[64] Exception(Breakpoint(800000fc)) at 0x800000fc -> Supervisor
+[101] Exception(EnvironmentCall(User)) at 0x1002 -> Supervisor
+[125] Exception(LoadPageFault(80000000)) at 0x100e -> Supervisor
+[143] Exception(EnvironmentCall(Supervisor)) at 0x800002d8 -> Machine
 ```
 
 As a library:
