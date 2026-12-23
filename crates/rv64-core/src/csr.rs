@@ -420,4 +420,33 @@ mod tests {
             .unwrap();
         assert_eq!(csrs.page_table_root(), Some(0x80000));
     }
+
+    #[test]
+    fn the_supervisor_timer_needs_both_permissions_from_machine_mode() {
+        for (menvcfg, mcounteren, allowed) in [
+            (0, 0, false),
+            (MENVCFG_STCE, 0, false),
+            (0, 0b10, false),
+            (MENVCFG_STCE, 0b10, true),
+        ] {
+            let mut csrs = Csrs::default();
+            csrs.write(address::MENVCFG, menvcfg, Privilege::Machine)
+                .unwrap();
+            csrs.write(address::MCOUNTEREN, mcounteren, Privilege::Machine)
+                .unwrap();
+            let written = csrs.write(address::STIMECMP, 5, Privilege::Supervisor);
+            assert_eq!(written.is_ok(), allowed, "{menvcfg:#x} {mcounteren:#x}");
+        }
+    }
+
+    #[test]
+    fn the_comparator_replaces_the_software_timer_bit() {
+        let timer = Interrupt::SupervisorTimer.mask();
+        let mut csrs = Csrs::default();
+        csrs.write(address::MIP, timer, Privilege::Machine).unwrap();
+        assert_eq!(csrs.pending(DeviceLines::default()), timer);
+        csrs.write(address::MENVCFG, MENVCFG_STCE, Privilege::Machine)
+            .unwrap();
+        assert_eq!(csrs.pending(DeviceLines::default()), 0);
+    }
 }

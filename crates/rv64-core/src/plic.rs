@@ -204,4 +204,16 @@ mod tests {
         plic.write(SUPERVISOR_THRESHOLD, 1);
         assert_ne!(plic.pending(), 0);
     }
+
+    #[test]
+    fn only_a_context_that_listens_to_a_source_can_complete_it() {
+        let mut plic = listening(&[(10, 1)]);
+        plic.set_level(10, true);
+        assert_eq!(plic.read(SUPERVISOR_CLAIM), 10);
+        // El contexto de M no la tiene habilitada: su aviso no cuenta.
+        plic.write(CONTEXT + 4, 10);
+        assert_eq!(plic.pending(), 0);
+        plic.write(SUPERVISOR_CLAIM, 10);
+        assert_ne!(plic.pending(), 0);
+    }
 }
