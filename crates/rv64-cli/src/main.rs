@@ -6,12 +6,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-use rv64_core::{ElfImage, Event, Machine, PowerOff, Stop, TICKS_PER_SECOND};
+use rv64_core::{Disk, ElfImage, Event, Machine, PowerOff, Stop, TICKS_PER_SECOND};
 
 const USAGE: &str = "Usage: rv64 [options] <program.elf>
 
 Options:
   --ram <MiB>        RAM size (default: 128)
+  --disk <file>      Disk image; what the machine writes is saved to it at the end
   --max-steps <n>    Stop after n steps
   --traps            Print every trap to stderr
   --stats            Print steps and speed to stderr at the end
@@ -21,6 +22,7 @@ const CHUNK: u64 = 100_000;
 
 struct Options {
     program: String,
+    disk: Option<String>,
     ram_mib: usize,
     max_steps: u64,
     traps: bool,
@@ -32,16 +34,16 @@ fn parse_options(mut arguments: impl Iterator<Item = String>) -> Result<Option<O
     let mut program = None;
     let mut options = Options {
         program: String::new(),
+        disk: None,
         ram_mib: 128,
         max_steps: u64::MAX,
         traps: false,
         stats: false,
     };
     while let Some(argument) = arguments.next() {
+        let mut value = || arguments.next().ok_or(format!("{argument} needs a value"));
         let mut number = || -> Result<u64, String> {
-            let value = arguments
-                .next()
-                .ok_or(format!("{argument} needs a value"))?;
+            let value = value()?;
             value
                 .parse()
                 .map_err(|_| format!("{argument}: '{value}' is not a number"))
@@ -54,6 +56,7 @@ fn parse_options(mut arguments: impl Iterator<Item = String>) -> Result<Option<O
                     .filter(|mib| (1..=4096).contains(mib))
                     .ok_or("--ram must be between 1 and 4096 MiB")?;
             }
+            "--disk" => options.disk = Some(value()?),
             "--max-steps" => options.max_steps = number()?,
             "--traps" => options.traps = true,
             "--stats" => options.stats = true,
@@ -131,7 +134,19 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     let image = ElfImage::parse(&file).map_err(|error| format!("{}: {error}", options.program))?;
     let mut machine = Machine::new(options.ram_mib << 20);
     machine.load(&image).map_err(|error| error.to_string())?;
+    if let Some(path) = &options.disk {
+        let image = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        machine.bus.insert_disk(Disk::new(image));
+    }
+    let result = run_to_the_end(&mut machine, options);
+    if let (Some(path), Some(disk)) = (&options.disk, machine.bus.disk()) {
+        // Se acabe como se acabe, a la máquina se le va la luz aquí.
+        fs::write(path, disk.after_power_cut()).map_err(|error| format!("{path}: {error}"))?;
+    }
+    result
+}
 
+fn run_to_the_end(machine: &mut Machine, options: &Options) -> Result<ExitCode, String> {
     let input = read_stdin();
     let mut stdout = io::stdout();
     let started = Instant::now();
@@ -140,7 +155,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
             machine.bus.push_input(&bytes);
         }
         let budget = CHUNK.min(options.max_steps - machine.steps());
-        let stop = run_chunk(&mut machine, budget, options.traps);
+        let stop = run_chunk(machine, budget, options.traps);
         let output = machine.bus.take_output();
         if !output.is_empty() {
             stdout
@@ -154,7 +169,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
                 eprintln!("rv64: the program failed with code {code}");
                 break ExitCode::FAILURE;
             }
-            Stop::Waiting => sleep(&mut machine, &input)?,
+            Stop::Waiting => sleep(machine, &input)?,
             Stop::Budget if machine.steps() >= options.max_steps => {
                 return Err(format!(
                     "stopped after {} steps at pc {:#x}",
