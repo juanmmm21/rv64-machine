@@ -117,6 +117,51 @@ pub fn translate(
     page_fault
 }
 
+/// Una página, normal o grande, tal como está en las tablas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappedPage {
+    pub address: u64,
+    pub physical: u64,
+    pub size: u64,
+    /// Los bits de `pte`.
+    pub flags: u64,
+}
+
+/// Todo lo que mapea una tabla raíz, por orden y sin efectos: para mirar desde fuera. Lo que no se
+/// entiende se salta, porque puede pillar al sistema a medio escribir la tabla.
+pub fn mapped_pages(bus: &Bus, root: u64) -> Vec<MappedPage> {
+    let mut pages = Vec::new();
+    collect_pages(bus, root, 0, LEVELS - 1, &mut pages);
+    pages
+}
+
+fn collect_pages(bus: &Bus, table: u64, base: u64, level: u32, pages: &mut Vec<MappedPage>) {
+    let Some(bytes) = bus.ram(table, PAGE_SIZE as usize) else {
+        return;
+    };
+    let shift = PAGE_BITS + level * VPN_BITS;
+    let (entries, _) = bytes.as_chunks::<8>();
+    for (index, entry) in (0u64..).zip(entries) {
+        let entry = u64::from_le_bytes(*entry);
+        if entry & pte::VALID == 0 {
+            continue;
+        }
+        // La mitad alta de las direcciones repite el bit 38 hasta el final.
+        let address = (((base | index << shift) << 25) as i64 >> 25) as u64;
+        let physical = ((entry >> pte::PPN_SHIFT) & pte::PPN_MASK) << PAGE_BITS;
+        if entry & (pte::READ | pte::EXECUTE) != 0 {
+            pages.push(MappedPage {
+                address,
+                physical,
+                size: 1 << shift,
+                flags: entry & 0xff,
+            });
+        } else if level > 0 {
+            collect_pages(bus, physical, address, level - 1, pages);
+        }
+    }
+}
+
 fn allowed(entry: u64, csrs: &Csrs, privilege: Privilege, access: Access) -> bool {
     let user_page = entry & pte::USER != 0;
     let reachable = match privilege {
@@ -197,6 +242,19 @@ mod tests {
         )
         .unwrap();
         assert_ne!(bus.load(leaf, 8).unwrap() & pte::DIRTY, 0);
+    }
+
+    #[test]
+    fn lists_what_the_table_maps() {
+        let (bus, _) = mapped(pte::READ | pte::USER);
+        let expected = MappedPage {
+            address: canonical(0),
+            physical: FRAME,
+            size: PAGE_SIZE,
+            flags: pte::VALID | pte::READ | pte::USER,
+        };
+        assert_eq!(mapped_pages(&bus, ROOT), [expected]);
+        assert_eq!(mapped_pages(&bus, 0), []);
     }
 
     #[test]

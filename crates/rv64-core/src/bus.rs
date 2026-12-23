@@ -10,6 +10,9 @@ pub const RAM_BASE: u64 = 0x8000_0000;
 pub const FINISHER_BASE: u64 = 0x0010_0000;
 const FINISHER_SIZE: u64 = 0x1000;
 
+/// En qué trozos se apunta lo escrito.
+pub(crate) const RAM_PAGE: usize = 4096;
+
 /// No hay nada en esa dirección física, o no admite ese tamaño de acceso.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessFault;
@@ -17,6 +20,8 @@ pub struct AccessFault;
 #[derive(Clone, Debug)]
 pub struct Bus {
     ram: Vec<u8>,
+    /// Un bit por página de RAM en la que se ha escrito desde la última vez que se preguntó.
+    written: Vec<u64>,
     uart: Uart,
     plic: Plic,
     pub clint: Clint,
@@ -24,10 +29,19 @@ pub struct Bus {
     pub finisher: Option<u32>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Devices {
+    uart: Uart,
+    plic: Plic,
+    clint: Clint,
+    finisher: Option<u32>,
+}
+
 impl Bus {
     pub fn new(ram_size: usize) -> Bus {
         Bus {
             ram: vec![0; ram_size],
+            written: vec![0; ram_size.div_ceil(RAM_PAGE).div_ceil(64)],
             uart: Uart::default(),
             plic: Plic::default(),
             clint: Clint::default(),
@@ -54,8 +68,61 @@ impl Bus {
 
     pub fn write_ram(&mut self, address: u64, bytes: &[u8]) -> Result<(), AccessFault> {
         let range = self.ram_range(address, bytes.len()).ok_or(AccessFault)?;
+        for page in range.start / RAM_PAGE..range.end.div_ceil(RAM_PAGE) {
+            self.mark_written(page);
+        }
         self.ram[range].copy_from_slice(bytes);
         Ok(())
+    }
+
+    #[inline]
+    fn mark_written(&mut self, page: usize) {
+        self.written[page / 64] |= 1 << (page % 64);
+    }
+
+    /// Las páginas de RAM en las que se ha escrito desde la última llamada.
+    pub(crate) fn take_written_pages(&mut self) -> Vec<usize> {
+        let mut pages = Vec::new();
+        for (index, word) in self.written.iter_mut().enumerate() {
+            let mut bits = std::mem::take(word);
+            while bits != 0 {
+                pages.push(index * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+        pages
+    }
+
+    pub(crate) fn page(&self, page: usize) -> &[u8] {
+        let start = page * RAM_PAGE;
+        &self.ram[start..self.ram.len().min(start + RAM_PAGE)]
+    }
+
+    /// Cambia una página sin apuntarla como escrita. Sin contenido, se queda a cero.
+    pub(crate) fn restore_page(&mut self, page: usize, contents: Option<&[u8]>) {
+        let start = page * RAM_PAGE;
+        let end = self.ram.len().min(start + RAM_PAGE);
+        match contents {
+            Some(contents) => self.ram[start..end].copy_from_slice(contents),
+            None => self.ram[start..end].fill(0),
+        }
+    }
+
+    /// El estado de los dispositivos: todo menos la RAM.
+    pub(crate) fn devices(&self) -> Devices {
+        Devices {
+            uart: self.uart.clone(),
+            plic: self.plic.clone(),
+            clint: self.clint.clone(),
+            finisher: self.finisher,
+        }
+    }
+
+    pub(crate) fn restore_devices(&mut self, devices: Devices) {
+        self.uart = devices.uart;
+        self.plic = devices.plic;
+        self.clint = devices.clint;
+        self.finisher = devices.finisher;
     }
 
     /// Encola bytes en el puerto serie, como si se hubieran tecleado.
@@ -120,6 +187,8 @@ impl Bus {
 
     pub fn store(&mut self, address: u64, size: u64, value: u64) -> Result<(), AccessFault> {
         if let Some(range) = self.ram_range(address, size as usize) {
+            self.mark_written(range.start / RAM_PAGE);
+            self.mark_written((range.end - 1) / RAM_PAGE);
             self.ram[range].copy_from_slice(&value.to_le_bytes()[..size as usize]);
             return Ok(());
         }
@@ -175,5 +244,15 @@ mod tests {
         assert_eq!(bus.load(RAM_BASE - 1, 1), Err(AccessFault));
         assert_eq!(bus.load(u64::MAX, 8), Err(AccessFault));
         assert_eq!(bus.load(0, 4), Err(AccessFault));
+    }
+
+    #[test]
+    fn written_pages_are_noted_once_even_when_a_store_crosses_two() {
+        let mut bus = Bus::new(3 * RAM_PAGE);
+        bus.store(RAM_BASE + RAM_PAGE as u64 - 4, 8, 1).unwrap();
+        assert_eq!(bus.take_written_pages(), [0, 1]);
+        assert_eq!(bus.take_written_pages(), []);
+        bus.write_ram(RAM_BASE + 2 * RAM_PAGE as u64, &[1]).unwrap();
+        assert_eq!(bus.take_written_pages(), [2]);
     }
 }

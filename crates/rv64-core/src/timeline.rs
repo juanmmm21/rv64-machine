@@ -1,0 +1,399 @@
+//! La máquina con memoria de lo que ha hecho, para volver a cualquier momento reciente.
+//!
+//! No guarda cada paso: cada cierto tiempo hace una foto de lo que ha cambiado, y apunta lo que
+//! viene de fuera, que son las teclas y los saltos del reloj. Como la máquina es determinista (ADR
+//! 0003), volver a un paso es recuperar la foto anterior y repetir lo que falta (ADR 0004).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::bus::Devices;
+use crate::hart::Hart;
+use crate::machine::{Event, Machine, Stop};
+
+/// Lo más que hay que repetir para volver a un paso.
+const STEPS_PER_CHECKPOINT: u64 = 1_000_000;
+/// Una máquina dormida apenas da pasos, pero apunta un salto del reloj cada vez que se la mira.
+const EVENTS_PER_CHECKPOINT: usize = 4096;
+const CHECKPOINTS: usize = 256;
+
+/// Lo que le llega a la máquina de fuera.
+#[derive(Clone, Debug)]
+enum External {
+    Input(Vec<u8>),
+    Clock(u64),
+}
+
+#[derive(Clone, Debug)]
+struct Checkpoint {
+    step: u64,
+    hart: Hart,
+    devices: Devices,
+    /// Cuánto se había escrito en la terminal.
+    printed: usize,
+    /// Las páginas que han cambiado desde la foto anterior. La primera foto tiene todas las que
+    /// no están a cero.
+    pages: BTreeMap<usize, Box<[u8]>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Timeline {
+    machine: Machine,
+    checkpoints: VecDeque<Checkpoint>,
+    /// La foto de la que parte el estado actual: lo escrito desde ella está apuntado en el bus.
+    base: usize,
+    /// Por orden. Lo de un paso le llega a la máquina justo antes de dar el siguiente.
+    externals: VecDeque<(u64, External)>,
+    /// Último paso que se conoce. Si la máquina está antes, es que se ha vuelto atrás.
+    end: u64,
+    printed: Vec<u8>,
+}
+
+impl Timeline {
+    /// Lo que la máquina haya hecho antes no se podrá recuperar.
+    pub fn new(mut machine: Machine) -> Timeline {
+        let printed = machine.bus.take_output();
+        let mut timeline = Timeline {
+            end: machine.steps,
+            machine,
+            checkpoints: VecDeque::new(),
+            base: 0,
+            externals: VecDeque::new(),
+            printed,
+        };
+        timeline.take_checkpoint();
+        timeline
+    }
+
+    pub fn machine(&self) -> &Machine {
+        &self.machine
+    }
+
+    /// Todo lo que se ha escrito en la terminal hasta el paso actual.
+    pub fn printed(&self) -> &[u8] {
+        &self.printed
+    }
+
+    /// El paso más antiguo al que se puede volver.
+    pub fn start(&self) -> u64 {
+        self.checkpoints
+            .front()
+            .map_or(self.end, |first| first.step)
+    }
+
+    /// El último paso conocido.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Teclea. Si se había vuelto atrás, lo que pasó después se olvida.
+    pub fn type_in(&mut self, bytes: &[u8]) {
+        self.add_external(External::Input(bytes.to_vec()));
+    }
+
+    /// Adelanta el reloj, como si la máquina hubiera dormido ese tiempo.
+    pub fn advance_clock(&mut self, ticks: u64) {
+        self.add_external(External::Clock(ticks));
+    }
+
+    /// Avanza hasta `budget` pasos, o hasta que la máquina se apague o se quede esperando, y
+    /// enseña cada uno a `observe`. Si se había vuelto atrás, lo que pasó después se olvida.
+    pub fn run(&mut self, budget: u64, mut observe: impl FnMut(&Machine, Event)) -> Stop {
+        self.forget_future();
+        let limit = self.machine.steps + budget;
+        let stop = loop {
+            if let Some(power_off) = self.machine.power_off() {
+                break Stop::PoweredOff(power_off);
+            }
+            if self.machine.steps >= limit {
+                break Stop::Budget;
+            }
+            let last = &self.checkpoints[self.base];
+            if self.machine.steps - last.step >= STEPS_PER_CHECKPOINT && self.is_untouched() {
+                self.collect_output();
+                self.take_checkpoint();
+            }
+            let event = self.machine.step();
+            observe(&self.machine, event);
+            if event == Event::Waiting {
+                break Stop::Waiting;
+            }
+        };
+        self.collect_output();
+        self.end = self.machine.steps;
+        stop
+    }
+
+    /// Lleva la máquina a un paso conocido, hacia atrás o hacia delante. Lo que se conoce de
+    /// después se conserva. Fuera de lo que se recuerda, va al extremo más cercano.
+    pub fn go_to(&mut self, step: u64) {
+        let step = step.clamp(self.start(), self.end);
+        let next = self
+            .checkpoints
+            .partition_point(|checkpoint| checkpoint.step <= step);
+        self.restore(next.saturating_sub(1));
+        let first = self
+            .externals
+            .partition_point(|(at, _)| *at < self.machine.steps);
+        for index in first..self.externals.len() {
+            // Lo que llega en el propio paso de destino es ya parte de lo siguiente, salvo que
+            // no haya siguiente.
+            let (at, external) = &self.externals[index];
+            if *at >= step && step != self.end {
+                break;
+            }
+            while self.machine.steps < *at {
+                self.machine.step();
+            }
+            apply(&mut self.machine, external);
+        }
+        while self.machine.steps < step {
+            self.machine.step();
+        }
+        self.collect_output();
+    }
+
+    fn add_external(&mut self, external: External) {
+        self.forget_future();
+        let last = &self.checkpoints[self.base];
+        let since = self.externals.partition_point(|(at, _)| *at < last.step);
+        if self.externals.len() - since >= EVENTS_PER_CHECKPOINT && self.is_untouched() {
+            self.take_checkpoint();
+        }
+        apply(&mut self.machine, &external);
+        self.externals.push_back((self.machine.steps, external));
+    }
+
+    /// Si en este paso aún no ha llegado nada de fuera. Las fotos son siempre de antes: lo que
+    /// llega en su mismo paso se repite al volver a ella.
+    fn is_untouched(&self) -> bool {
+        let last = self.externals.back().map(|(at, _)| *at);
+        last.is_none_or(|at| at < self.machine.steps)
+    }
+
+    fn collect_output(&mut self) {
+        self.printed.extend(self.machine.bus.take_output());
+    }
+
+    /// Tira lo que se sabía de más allá del paso actual.
+    fn forget_future(&mut self) {
+        let now = self.machine.steps;
+        if now == self.end {
+            return;
+        }
+        self.end = now;
+        self.checkpoints.truncate(self.base + 1);
+        let known = self.externals.partition_point(|(at, _)| *at < now);
+        self.externals.truncate(known);
+    }
+
+    /// Solo desde el último paso conocido.
+    fn take_checkpoint(&mut self) {
+        let pages = self.machine.bus.take_written_pages();
+        self.checkpoints.push_back(Checkpoint {
+            step: self.machine.steps,
+            hart: self.machine.hart.clone(),
+            devices: self.machine.bus.devices(),
+            printed: self.printed.len(),
+            pages: pages
+                .into_iter()
+                .map(|page| (page, self.machine.bus.page(page).into()))
+                .collect(),
+        });
+        if self.checkpoints.len() > CHECKPOINTS {
+            self.forget_oldest();
+        }
+        self.base = self.checkpoints.len() - 1;
+    }
+
+    fn forget_oldest(&mut self) {
+        let Some(oldest) = self.checkpoints.pop_front() else {
+            return;
+        };
+        if let Some(first) = self.checkpoints.front_mut() {
+            for (page, contents) in oldest.pages {
+                first.pages.entry(page).or_insert(contents);
+            }
+            let start = first.step;
+            self.externals.retain(|(at, _)| *at >= start);
+        }
+    }
+
+    fn restore(&mut self, target: usize) {
+        // Solo puede ser distinto lo que se ha escrito entre una foto y otra, y desde la última.
+        let mut changed: BTreeSet<usize> =
+            self.machine.bus.take_written_pages().into_iter().collect();
+        let between = self.base.min(target) + 1..=self.base.max(target);
+        for checkpoint in self.checkpoints.range(between) {
+            changed.extend(checkpoint.pages.keys());
+        }
+        for page in changed {
+            let contents = self
+                .checkpoints
+                .range(..=target)
+                .rev()
+                .find_map(|checkpoint| checkpoint.pages.get(&page));
+            self.machine
+                .bus
+                .restore_page(page, contents.map(|contents| &**contents));
+        }
+        let checkpoint = &self.checkpoints[target];
+        self.machine.hart = checkpoint.hart.clone();
+        self.machine.bus.restore_devices(checkpoint.devices.clone());
+        self.machine.steps = checkpoint.step;
+        self.printed.truncate(checkpoint.printed);
+        self.base = target;
+    }
+}
+
+fn apply(machine: &mut Machine, external: &External) {
+    match external {
+        External::Input(bytes) => machine.bus.push_input(bytes),
+        External::Clock(ticks) => {
+            let mtime = &mut machine.bus.clint.mtime;
+            *mtime = mtime.saturating_add(*ticks);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::ElfImage;
+    use crate::machine::PowerOff;
+
+    const RAM: usize = 1 << 20;
+
+    fn start(program: &[u8]) -> Timeline {
+        let mut machine = Machine::new(RAM);
+        machine.load(&ElfImage::parse(program).unwrap()).unwrap();
+        Timeline::new(machine)
+    }
+
+    fn assert_same(timeline: &Timeline, expected: &Timeline) {
+        let state = |timeline: &Timeline| {
+            let machine = &timeline.machine;
+            let devices = machine.bus.devices();
+            format!("{} {:?} {devices:?}", machine.steps, machine.hart)
+        };
+        assert_eq!(state(timeline), state(expected));
+        assert!(
+            timeline.machine.bus.ram(crate::RAM_BASE, RAM)
+                == expected.machine.bus.ram(crate::RAM_BASE, RAM)
+        );
+        assert_eq!(timeline.printed, expected.printed);
+    }
+
+    /// Corre anotando copias, y luego visita esos momentos en desorden.
+    #[test]
+    fn any_known_step_can_be_visited_again_in_any_order() {
+        let mut timeline = start(include_bytes!("../tests/programs/primes.elf"));
+        let mut moments = vec![timeline.clone()];
+        for steps in [10, 999_990, 1, 1_500_000, 700_000, 2_000_001] {
+            timeline.run(steps, |_, _| {});
+            moments.push(timeline.clone());
+        }
+        assert!(timeline.checkpoints.len() > 3);
+        for index in [6, 0, 5, 2, 3, 1, 4, 6, 3] {
+            timeline.go_to(moments[index].machine.steps);
+            assert_same(&timeline, &moments[index]);
+        }
+    }
+
+    #[test]
+    fn what_came_from_outside_happens_again_at_the_same_time() {
+        let mut timeline = start(include_bytes!("../tests/programs/keyboard.elf"));
+        let mut moments = Vec::new();
+        let mut stop = timeline.run(100_000, |_, _| {});
+        for key in *b"hola.nada" {
+            if stop != Stop::Waiting {
+                break;
+            }
+            timeline.advance_clock(1234);
+            timeline.type_in(&[key]);
+            moments.push(timeline.clone());
+            stop = timeline.run(100_000, |_, _| {});
+        }
+        assert!(moments.len() > 2);
+        let finished = timeline.clone();
+        // En el paso de cada tecla se ve la máquina justo antes de que llegue.
+        for moment in moments.iter().rev() {
+            timeline.go_to(moment.machine.steps);
+            timeline.go_to(moment.machine.steps + 1);
+            let mut expected = moment.clone();
+            expected.run(1, |_, _| {});
+            assert_same(&timeline, &expected);
+        }
+        timeline.go_to(u64::MAX);
+        assert_same(&timeline, &finished);
+    }
+
+    #[test]
+    fn a_key_that_comes_with_a_checkpoint_is_not_typed_twice() {
+        let mut timeline = start(include_bytes!("../tests/programs/keyboard.elf"));
+        timeline.run(100_000, |_, _| {});
+        // Obliga a que toque foto en el mismo paso en el que se teclea.
+        timeline.machine.steps += STEPS_PER_CHECKPOINT;
+        timeline.end = timeline.machine.steps;
+        timeline.take_checkpoint();
+        timeline.machine.steps += STEPS_PER_CHECKPOINT;
+        timeline.end = timeline.machine.steps;
+        timeline.type_in(b"a");
+        timeline.run(3, |_, _| {});
+        let step = timeline.checkpoints[timeline.base].step;
+        assert!(timeline.externals.iter().all(|(at, _)| *at != step));
+    }
+
+    #[test]
+    fn doing_something_else_in_the_past_forgets_what_came_after() {
+        let mut timeline = start(include_bytes!("../tests/programs/echo.elf"));
+        timeline.run(100, |_, _| {});
+        let before = timeline.clone();
+        timeline.type_in(b"uno.");
+        assert_eq!(
+            timeline.run(100_000, |_, _| {}),
+            Stop::PoweredOff(PowerOff::Success)
+        );
+        assert_eq!(timeline.printed(), b"uno");
+        timeline.go_to(before.machine.steps);
+        assert_same(&timeline, &before);
+        assert!(timeline.end() > before.end());
+        timeline.type_in(b"dos.");
+        assert_eq!(timeline.end(), before.end());
+        timeline.run(100_000, |_, _| {});
+        assert_eq!(timeline.printed(), b"dos");
+        // Al repetirlo, solo existe lo segundo.
+        let after = timeline.clone();
+        timeline.go_to(0);
+        timeline.go_to(u64::MAX);
+        assert_same(&timeline, &after);
+    }
+
+    #[test]
+    fn a_new_future_does_not_use_the_checkpoints_of_the_old_one() {
+        let mut timeline = start(include_bytes!("../tests/programs/primes.elf"));
+        timeline.run(3_500_000, |_, _| {});
+        timeline.go_to(1_200_000);
+        timeline.advance_clock(5);
+        timeline.run(2_000_000, |_, _| {});
+        let after = timeline.clone();
+        timeline.go_to(1_100_000);
+        timeline.go_to(u64::MAX);
+        assert_same(&timeline, &after);
+    }
+
+    #[test]
+    fn the_oldest_is_forgotten_and_the_rest_still_works() {
+        let mut timeline = start(include_bytes!("../tests/programs/primes.elf"));
+        timeline.run(3_500_000, |_, _| {});
+        let start = timeline.checkpoints[2].step;
+        timeline.forget_oldest();
+        timeline.forget_oldest();
+        timeline.base -= 2;
+        assert_eq!(timeline.start(), start);
+        let now = timeline.clone();
+        timeline.go_to(0);
+        assert_eq!(timeline.machine.steps, start);
+        timeline.go_to(u64::MAX);
+        assert_same(&timeline, &now);
+    }
+}

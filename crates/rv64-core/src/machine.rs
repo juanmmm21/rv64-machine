@@ -54,7 +54,7 @@ pub enum Stop {
 pub struct Machine {
     pub hart: Hart,
     pub bus: Bus,
-    steps: u64,
+    pub(crate) steps: u64,
 }
 
 impl Machine {
