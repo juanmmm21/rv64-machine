@@ -1,0 +1,19 @@
+[package]
+name = "rv64-core"
+description = "An RV64IMAC machine with privilege modes, Sv39 paging and memory-mapped devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+# Decodificador independiente contra el que se comprueba el de la extensión C (ADR 0002).
+rv-isa = { git = "https://github.com/juanmmm21/rvscope", rev = "169ea6dd0f247bd2c5741529aefad3815cfa06b1" }
+
+[lints]
+workspace = true

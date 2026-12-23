@@ -1,0 +1,24 @@
+//! Una máquina RV64IMAC completa: un hart con modos M, S y U, memoria virtual Sv39 y los
+//! dispositivos que un sistema operativo necesita para arrancar, con el mapa de memoria de la
+//! placa `virt` de QEMU.
+//!
+//! La máquina es determinista y se puede clonar: el mismo programa con la misma entrada pasa por
+//! los mismos estados, sin reloj del anfitrión ni hilos.
+
+pub mod bus;
+pub mod clint;
+pub mod compressed;
+pub mod csr;
+pub mod elf;
+mod execute;
+pub mod hart;
+pub mod machine;
+pub mod mmu;
+pub mod trap;
+pub mod uart;
+
+pub use bus::{Bus, RAM_BASE};
+pub use elf::{ElfError, ElfImage};
+pub use hart::Hart;
+pub use machine::{Event, Machine, MachineError, PowerOff, Stop};
+pub use trap::{Exception, Interrupt, Privilege, Trap};
