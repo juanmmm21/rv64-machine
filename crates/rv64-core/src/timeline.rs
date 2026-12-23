@@ -49,20 +49,24 @@ pub struct Timeline {
     externals: VecDeque<(u64, External)>,
     /// Último paso que se conoce. Si la máquina está antes, es que se ha vuelto atrás.
     end: u64,
-    printed: Vec<u8>,
+    /// Lo escrito en la terminal hasta el último paso conocido.
+    output: Vec<u8>,
+    /// Cuánto de eso se había escrito ya en el paso actual.
+    printed: usize,
 }
 
 impl Timeline {
     /// Lo que la máquina haya hecho antes no se podrá recuperar.
     pub fn new(mut machine: Machine) -> Timeline {
-        let printed = machine.bus.take_output();
+        let output = machine.bus.take_output();
         let mut timeline = Timeline {
             end: machine.steps,
             machine,
             checkpoints: VecDeque::new(),
             base: 0,
             externals: VecDeque::new(),
-            printed,
+            printed: output.len(),
+            output,
         };
         timeline.take_checkpoint();
         timeline
@@ -74,7 +78,7 @@ impl Timeline {
 
     /// Todo lo que se ha escrito en la terminal hasta el paso actual.
     pub fn printed(&self) -> &[u8] {
-        &self.printed
+        &self.output[..self.printed]
     }
 
     /// El paso más antiguo al que se puede volver.
@@ -175,7 +179,11 @@ impl Timeline {
     }
 
     fn collect_output(&mut self) {
-        self.printed.extend(self.machine.bus.take_output());
+        let new = self.machine.bus.take_output();
+        // Lo que se repite ya está apuntado.
+        let known = new.len().min(self.output.len() - self.printed);
+        self.output.extend(&new[known..]);
+        self.printed += new.len();
     }
 
     /// Tira lo que se sabía de más allá del paso actual.
@@ -185,6 +193,7 @@ impl Timeline {
             return;
         }
         self.end = now;
+        self.output.truncate(self.printed);
         self.checkpoints.truncate(self.base + 1);
         let known = self.externals.partition_point(|(at, _)| *at < now);
         self.externals.truncate(known);
@@ -200,7 +209,7 @@ impl Timeline {
             step: self.machine.steps,
             hart: self.machine.hart.clone(),
             devices: self.machine.bus.devices(),
-            printed: self.printed.len(),
+            printed: self.printed,
             ram,
             disk,
         });
@@ -238,7 +247,7 @@ impl Timeline {
         self.machine.hart = checkpoint.hart.clone();
         self.machine.bus.restore_devices(checkpoint.devices.clone());
         self.machine.steps = checkpoint.step;
-        self.printed.truncate(checkpoint.printed);
+        self.printed = checkpoint.printed;
         self.base = target;
     }
 }
@@ -308,7 +317,7 @@ mod tests {
             timeline.machine.bus.ram(crate::RAM_BASE, RAM)
                 == expected.machine.bus.ram(crate::RAM_BASE, RAM)
         );
-        assert_eq!(timeline.printed, expected.printed);
+        assert_eq!(timeline.printed(), expected.printed());
     }
 
     /// Corre anotando copias, y luego visita esos momentos en desorden.
