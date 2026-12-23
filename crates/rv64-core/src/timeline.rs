@@ -374,9 +374,13 @@ mod tests {
         timeline.run(3_500_000, |_, _| {});
         timeline.go_to(1_200_000);
         timeline.advance_clock(5);
-        timeline.run(2_000_000, |_, _| {});
+        timeline.run(1_300_000, |_, _| {});
+        let middle = timeline.clone();
+        timeline.run(700_000, |_, _| {});
         let after = timeline.clone();
         timeline.go_to(1_100_000);
+        timeline.go_to(2_500_000);
+        assert_same(&timeline, &middle);
         timeline.go_to(u64::MAX);
         assert_same(&timeline, &after);
     }
