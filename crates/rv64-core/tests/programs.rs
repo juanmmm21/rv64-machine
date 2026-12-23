@@ -1,0 +1,126 @@
+//! Programas propios, para lo que los riscv-tests no miran: qué se apunta al entrar en un trap,
+//! las interrupciones, los dispositivos y que la máquina sea determinista. Si algo no cuadra, el
+//! programa se apaga con el código de la comprobación que ha fallado.
+
+// La excepción de clippy.toml para los tests no llega a las funciones auxiliares de este fichero.
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use rv64_core::{
+    ElfImage, Event, Interrupt, Machine, MachineError, PowerOff, Privilege, Stop, Trap,
+};
+
+const RAM_SIZE: usize = 1 << 20;
+const BUDGET: u64 = 100_000;
+
+fn machine(name: &str) -> Machine {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/programs/{name}.elf"));
+    let file = fs::read(path).unwrap();
+    let mut machine = Machine::new(RAM_SIZE);
+    machine.load(&ElfImage::parse(&file).unwrap()).unwrap();
+    machine
+}
+
+#[test]
+fn prints_through_the_serial_port_and_powers_off() {
+    let mut machine = machine("hello");
+    assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
+    assert_eq!(machine.bus.uart.take_output(), b"hello from rv64-machine\n");
+}
+
+#[test]
+fn reads_what_is_typed() {
+    let mut machine = machine("echo");
+    assert_eq!(machine.run(100), Stop::Budget);
+    machine.bus.uart.push_input(b"hola.nada");
+    assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
+    assert_eq!(machine.bus.uart.take_output(), b"hola");
+}
+
+#[test]
+fn traps_cross_the_three_modes() {
+    let mut machine = machine("traps");
+    let mut modes = Vec::new();
+    while machine.power_off().is_none() && machine.steps() < BUDGET {
+        if modes.last() != Some(&machine.hart.privilege) {
+            modes.push(machine.hart.privilege);
+        }
+        machine.step();
+    }
+    assert_eq!(machine.power_off(), Some(PowerOff::Success));
+    use Privilege::{Machine as M, Supervisor as S, User as U};
+    assert_eq!(modes, [M, S, U, S, U, S, M]);
+}
+
+#[test]
+fn sleeps_until_the_timer_and_delegates_interrupts() {
+    let mut machine = machine("interrupts");
+    assert_eq!(machine.run(BUDGET), Stop::Waiting);
+    let mut waited = 0;
+    let wake = loop {
+        match machine.step() {
+            Event::Waiting => waited += 1,
+            event => break event,
+        }
+    };
+    assert!(waited > 100, "solo ha esperado {waited} pasos");
+    assert!(matches!(
+        wake,
+        Event::Trapped {
+            trap: Trap::Interrupt(Interrupt::MachineTimer),
+            ..
+        }
+    ));
+    assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
+}
+
+#[test]
+fn skipping_to_the_timer_ends_the_wait() {
+    let mut machine = machine("interrupts");
+    assert_eq!(machine.run(BUDGET), Stop::Waiting);
+    assert!(machine.skip_to_timer());
+    assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Success));
+}
+
+#[test]
+fn a_copy_of_the_machine_follows_the_same_path() {
+    let mut original = machine("traps");
+    original.run(40);
+    let mut copy = original.clone();
+    while original.power_off().is_none() && original.steps() < BUDGET {
+        assert_eq!(original.step(), copy.step());
+    }
+    assert_eq!(copy.power_off(), Some(PowerOff::Success));
+}
+
+#[test]
+fn a_program_that_does_not_fit_is_rejected() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/programs/traps.elf");
+    let file = fs::read(path).unwrap();
+    let error = Machine::new(4096)
+        .load(&ElfImage::parse(&file).unwrap())
+        .unwrap_err();
+    assert!(matches!(error, MachineError::SegmentOutsideRam { .. }));
+}
+
+#[test]
+fn a_damaged_elf_is_an_error_and_never_a_panic() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/programs/hello.elf");
+    let file = fs::read(path).unwrap();
+    for length in 0..file.len() {
+        if let Ok(image) = ElfImage::parse(&file[..length]) {
+            let _ = image.symbol("_start");
+        }
+    }
+    // Cada byte de la cabecera, puesto al máximo: desplazamientos y tamaños absurdos.
+    for index in 0..64 {
+        let mut damaged = file.clone();
+        damaged[index] = 0xff;
+        if let Ok(image) = ElfImage::parse(&damaged) {
+            let _ = image.symbol("_start");
+            let _ = Machine::new(RAM_SIZE).load(&image);
+        }
+    }
+}
