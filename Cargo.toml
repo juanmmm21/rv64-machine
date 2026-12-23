@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/rv64-core", "crates/rv64-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/juanmmm21/rv64-machine"
+authors = ["juanmmm21"]
+rust-version = "1.88"
+
+[workspace.dependencies]
+rv64-core = { path = "crates/rv64-core" }
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
