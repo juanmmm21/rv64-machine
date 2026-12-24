@@ -1,18 +1,22 @@
 //! `rv64`: ejecuta un ELF de RV64 en la máquina, con el puerto serie en la terminal.
 
 use std::io::{self, IsTerminal, Read, Write};
+use std::net::{SocketAddr, UdpSocket};
 use std::process::ExitCode;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-use rv64_core::{Disk, ElfImage, Event, Machine, PowerOff, Stop, TICKS_PER_SECOND};
+use rv64_core::{Disk, ElfImage, Event, Machine, Network, PowerOff, Stop, TICKS_PER_SECOND};
 
 const USAGE: &str = "Usage: rv64 [options] <program.elf>
 
 Options:
   --ram <MiB>        RAM size (default: 128)
   --disk <file>      Disk image; what the machine writes is saved to it at the end
+  --network <local>,<remote>
+                     Network card. Each frame travels in a UDP datagram, from the local
+                     address:port to the remote one, as in QEMU's dgram network
   --max-steps <n>    Stop after n steps
   --traps            Print every trap to stderr
   --stats            Print steps and speed to stderr at the end
@@ -20,9 +24,22 @@ Options:
 
 const CHUNK: u64 = 100_000;
 
+/// Lo que le llega a la máquina de fuera.
+enum External {
+    Keys(Vec<u8>),
+    Frame(Vec<u8>),
+}
+
+#[derive(Clone, Copy)]
+struct Cable {
+    local: SocketAddr,
+    remote: SocketAddr,
+}
+
 struct Options {
     program: String,
     disk: Option<String>,
+    cable: Option<Cable>,
     ram_mib: usize,
     max_steps: u64,
     traps: bool,
@@ -35,6 +52,7 @@ fn parse_options(mut arguments: impl Iterator<Item = String>) -> Result<Option<O
     let mut options = Options {
         program: String::new(),
         disk: None,
+        cable: None,
         ram_mib: 128,
         max_steps: u64::MAX,
         traps: false,
@@ -57,6 +75,7 @@ fn parse_options(mut arguments: impl Iterator<Item = String>) -> Result<Option<O
                     .ok_or("--ram must be between 1 and 4096 MiB")?;
             }
             "--disk" => options.disk = Some(value()?),
+            "--network" => options.cable = Some(parse_cable(&value()?)?),
             "--max-steps" => options.max_steps = number()?,
             "--traps" => options.traps = true,
             "--stats" => options.stats = true,
@@ -69,19 +88,74 @@ fn parse_options(mut arguments: impl Iterator<Item = String>) -> Result<Option<O
     Ok(Some(options))
 }
 
+fn parse_cable(value: &str) -> Result<Cable, String> {
+    let (local, remote) = value
+        .split_once(',')
+        .ok_or("--network needs two addresses: local,remote")?;
+    let address = |text: &str| {
+        text.parse()
+            .map_err(|_| format!("--network: '{text}' is not an address:port"))
+    };
+    Ok(Cable {
+        local: address(local)?,
+        remote: address(remote)?,
+    })
+}
+
 /// Lee la entrada en otro hilo, para que un programa que no la usa no se quede bloqueado.
-fn read_stdin() -> Receiver<Vec<u8>> {
-    let (sender, receiver) = channel();
+fn read_stdin(sender: Sender<External>) {
     thread::spawn(move || {
         let mut buffer = [0; 1024];
         // Un error de lectura se trata como el final de la entrada: no hay más que mandar.
         while let Ok(length @ 1..) = io::stdin().read(&mut buffer) {
-            if sender.send(buffer[..length].to_vec()).is_err() {
+            if sender
+                .send(External::Keys(buffer[..length].to_vec()))
+                .is_err()
+            {
                 break;
             }
         }
     });
-    receiver
+}
+
+/// Enchufa la tarjeta. La dirección sale del puerto, así dos máquinas en el mismo ordenador tienen
+/// direcciones distintas.
+fn plug_in(
+    machine: &mut Machine,
+    cable: Cable,
+    sender: Sender<External>,
+) -> Result<UdpSocket, String> {
+    let failed = |error: io::Error| format!("{}: {error}", cable.local);
+    let socket = UdpSocket::bind(cable.local).map_err(failed)?;
+    let [high, low] = cable.local.port().to_be_bytes();
+    machine
+        .bus
+        .insert_network(Network::new([2, 0, 0, 0, high, low]));
+    let incoming = socket.try_clone().map_err(failed)?;
+    thread::spawn(move || {
+        let mut buffer = [0; 2048];
+        loop {
+            // Un fallo aquí suele ser que al otro lado aún no hay nadie. Un cable tampoco avisa.
+            let Ok((length, from)) = incoming.recv_from(&mut buffer) else {
+                continue;
+            };
+            if from == cable.remote
+                && sender
+                    .send(External::Frame(buffer[..length].to_vec()))
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+    Ok(socket)
+}
+
+fn receive(machine: &mut Machine, external: &External) {
+    match external {
+        External::Keys(bytes) => machine.bus.push_input(bytes),
+        External::Frame(frame) => machine.bus.receive_frame(frame),
+    }
 }
 
 fn run_chunk(machine: &mut Machine, budget: u64, show_traps: bool) -> Stop {
@@ -109,7 +183,7 @@ fn run_chunk(machine: &mut Machine, budget: u64, show_traps: bool) -> Stop {
 
 /// Espera con la máquina dormida: hasta que haya entrada o toque el reloj, lo que llegue antes. Si
 /// ya no puede llegar entrada, no hay por qué esperar de verdad y se adelanta el reloj.
-fn sleep(machine: &mut Machine, input: &Receiver<Vec<u8>>) -> Result<(), String> {
+fn sleep(machine: &mut Machine, input: &Receiver<External>) -> Result<(), String> {
     let ticks = machine.ticks_until_timer();
     let received = match ticks {
         _ if !machine.listens_to_devices() => Err(RecvTimeoutError::Disconnected),
@@ -121,7 +195,7 @@ fn sleep(machine: &mut Machine, input: &Receiver<Vec<u8>>) -> Result<(), String>
         None => input.recv().map_err(|_| RecvTimeoutError::Disconnected),
     };
     match received {
-        Ok(bytes) => machine.bus.push_input(&bytes),
+        Ok(external) => receive(machine, &external),
         Err(_) if machine.skip_to_timer() => {}
         Err(_) => return Err("the machine is asleep and nothing can wake it".into()),
     }
@@ -147,12 +221,20 @@ fn run(options: &Options) -> Result<ExitCode, String> {
 }
 
 fn run_to_the_end(machine: &mut Machine, options: &Options) -> Result<ExitCode, String> {
-    let input = read_stdin();
+    let (sender, input) = channel();
+    let cable = match options.cable {
+        Some(cable) => {
+            let socket = plug_in(machine, cable, sender.clone())?;
+            Some((socket, cable.remote))
+        }
+        None => None,
+    };
+    read_stdin(sender);
     let mut stdout = io::stdout();
     let started = Instant::now();
     let code = loop {
-        while let Ok(bytes) = input.try_recv() {
-            machine.bus.push_input(&bytes);
+        while let Ok(external) = input.try_recv() {
+            receive(machine, &external);
         }
         let budget = CHUNK.min(options.max_steps - machine.steps());
         let stop = run_chunk(machine, budget, options.traps);
@@ -162,6 +244,12 @@ fn run_to_the_end(machine: &mut Machine, options: &Options) -> Result<ExitCode, 
                 .write_all(&output)
                 .and_then(|()| stdout.flush())
                 .map_err(|error| error.to_string())?;
+        }
+        if let Some((socket, remote)) = &cable {
+            for frame in machine.bus.take_frames() {
+                // Lo que no llega se pierde, como en cualquier red: ya lo repetirá quien lo mandó.
+                let _ = socket.send_to(&frame, remote);
+            }
         }
         match stop {
             Stop::PoweredOff(PowerOff::Success | PowerOff::Reset) => break ExitCode::SUCCESS,
