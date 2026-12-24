@@ -1,6 +1,6 @@
 # rv64-machine
 
-An RV64 computer in Rust, complete enough to boot an operating system: privilege modes, virtual memory, traps, timers, a serial port and a disk, with no dependencies beyond an error-derive macro.
+An RV64 computer in Rust, complete enough to boot an operating system: privilege modes, virtual memory, traps, timers, a serial port, a disk and a network card, with no dependencies beyond an error-derive macro.
 
 It is the hardware of **Vitrine**, a computer built from scratch to be looked into.
 
@@ -22,6 +22,7 @@ It is a library first. The machine is a plain value: it can be stepped one instr
 - **Deterministic by design.** Time comes from executed steps, never from the host's clock, and there are no threads. A copy of the machine follows exactly the same path as the original, which is what makes stepping back possible.
 - **It goes backwards.** `Timeline` takes the machine to any recent step, exactly: it saves the pages of memory and disk that change every million steps, notes what came from outside, and replays the rest. Running forwards costs the same with it.
 - **A disk that can lose what it was told.** Writes stay in the disk's cache until they are flushed, as in a real one. `Disk::after_power_cut` gives what would be left if the power went now, so a file system can be put to the test.
+- **Two machines can be wired together.** The network card hands over the frames it sends and takes the ones that arrive, and what carries them is up to you: another machine in the same process, a UDP socket, or QEMU at the other end. What arrives is replayed when going back; what was sent is not sent again.
 - **Two decoders that must agree.** Every possible 16-bit encoding is compared with the decoder of [rvscope](https://github.com/juanmmm21/rvscope), written separately from an instruction table.
 - **It never trusts its input.** The ELF loader checks every offset; truncated and corrupted files are errors, never panics. Unsafe code is forbidden across the workspace.
 
@@ -30,7 +31,7 @@ It is a library first. The machine is a plain value: it can be stepped one instr
 - **The official [riscv-tests](https://github.com/riscv-software-src/riscv-tests)**: 111 programs covering the base integer set, multiply and divide, atomics, compressed instructions, and machine and supervisor modes. One upstream test, `rv64mi-pmpaddr`, is left out because it assumes physical memory protection, which is optional and not implemented.
 - **Programs of its own** for what those do not check: which mode a trap came from and what is restored on return, a user program denied access to kernel memory, sleeping until a timer or a key press, the supervisor timer, and delegated software interrupts.
 
-Those programs also run on QEMU: `scripts/compare-with-qemu.sh` checks that both machines print the same, end the same way and leave the same bytes on the disk.
+Those programs also run on QEMU: `scripts/compare-with-qemu.sh` checks that both machines print the same, end the same way and leave the same bytes on the disk. It also wires one to the other and checks that they hear each other.
 
 The test programs are committed as ELF files, so running the tests needs no RISC-V toolchain.
 
@@ -41,6 +42,7 @@ The test programs are committed as ELF files, so running the tests needs no RISC
 - **UART:** 16550-compatible serial port at `0x1000_0000`, polled or interrupt-driven.
 - **PLIC:** external interrupts for machine and supervisor mode at `0x0c00_0000`.
 - **Disk:** a virtio block device over MMIO at `0x1000_1000`, with a write cache that is lost in a power cut unless it is flushed.
+- **Network:** a virtio network card over MMIO at `0x1000_2000`.
 - **CLINT:** timer, comparator and software interrupt at `0x0200_0000`.
 - **Finisher:** power-off device at `0x0010_0000`, with an exit code.
 
@@ -53,7 +55,7 @@ cargo build --release
 ./target/release/rv64 --stats crates/rv64-core/tests/programs/primes.elf
 ```
 
-Standard input and output are the serial port, and `--disk <file>` plugs in a disk image. `--traps` prints every trap with its cause, address and the mode that handles it:
+Standard input and output are the serial port, `--disk <file>` plugs in a disk image, and `--network <local>,<remote>` a network cable made of UDP datagrams, compatible with QEMU's `dgram`. `--traps` prints every trap with its cause, address and the mode that handles it:
 
 ```console
 $ rv64 --traps crates/rv64-core/tests/programs/traps.elf
@@ -92,7 +94,9 @@ rv64-machine/
 │   │   │   ├── csr.rs         control registers and their access rules
 │   │   │   ├── mmu.rs         Sv39 translation
 │   │   │   ├── bus.rs         physical memory map
+│   │   │   ├── virtio.rs      what virtio devices share: registers and queues
 │   │   │   ├── disk.rs        virtio block device and its cache
+│   │   │   ├── network.rs     virtio network card
 │   │   │   ├── memory.rs      bytes that remember which pages were written
 │   │   │   ├── uart.rs, plic.rs, clint.rs
 │   │   │   └── elf.rs         executable loader
