@@ -146,6 +146,12 @@ impl Timeline {
     /// Lleva la máquina a un paso conocido, hacia atrás o hacia delante. Lo que se conoce de
     /// después se conserva. Fuera de lo que se recuerda, va al extremo más cercano.
     pub fn go_to(&mut self, step: u64) {
+        self.replay_to(step, |_, _| {});
+    }
+
+    /// Lo mismo, y enseña a `observe` los pasos que se repiten para llegar: de la foto anterior a
+    /// ese momento.
+    pub fn replay_to(&mut self, step: u64, mut observe: impl FnMut(&Machine, Event)) {
         let step = step.clamp(self.start(), self.end);
         let next = self
             .checkpoints
@@ -162,12 +168,14 @@ impl Timeline {
                 break;
             }
             while self.machine.steps < *at {
-                self.machine.step();
+                let event = self.machine.step();
+                observe(&self.machine, event);
             }
             apply(&mut self.machine, external);
         }
         while self.machine.steps < step {
-            self.machine.step();
+            let event = self.machine.step();
+            observe(&self.machine, event);
         }
         self.machine.bus.take_frames();
         self.collect_output();
@@ -349,6 +357,24 @@ mod tests {
             timeline.go_to(moments[index].machine.steps);
             assert_same(&timeline, &moments[index]);
         }
+    }
+
+    /// Lo que se ve al repetir es lo que se vio la primera vez.
+    #[test]
+    fn a_replay_shows_the_same_steps() {
+        let mut timeline = start(include_bytes!("../tests/programs/keyboard.elf"));
+        let mut seen = Vec::new();
+        for key in *b"hola" {
+            timeline.advance_clock(1234);
+            timeline.type_in(&[key]);
+            timeline.run(100_000, |machine, event| seen.push((machine.steps, event)));
+        }
+        let mut again = Vec::new();
+        let middle = seen.len() / 2;
+        timeline.replay_to(seen[middle].0, |machine, event| {
+            again.push((machine.steps, event));
+        });
+        assert_eq!(again, seen[..=middle]);
     }
 
     #[test]
