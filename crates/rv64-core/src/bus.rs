@@ -2,10 +2,12 @@
 //! que el mismo núcleo arranque en los dos sitios.
 
 use crate::clint::{CLINT_BASE, CLINT_SIZE, Clint};
-use crate::disk::{DISK_BASE, DISK_SIZE, DISK_SOURCE, Disk, DiskState};
+use crate::disk::{DISK_BASE, DISK_SOURCE, Disk, DiskState};
 use crate::memory::Memory;
+use crate::network::{NETWORK_BASE, NETWORK_SOURCE, Network, NetworkState};
 use crate::plic::{PLIC_BASE, PLIC_SIZE, Plic};
 use crate::uart::{UART_BASE, UART_SIZE, UART_SOURCE, Uart};
+use crate::virtio::{CONFIGURATION, SLOT_SIZE};
 
 pub const RAM_BASE: u64 = 0x8000_0000;
 /// Dispositivo de apagado (`sifive_test` en QEMU).
@@ -21,6 +23,7 @@ pub struct Bus {
     plic: Plic,
     pub clint: Clint,
     pub(crate) disk: Option<Disk>,
+    pub(crate) network: Option<Network>,
     /// Última palabra escrita en el dispositivo de apagado.
     pub finisher: Option<u32>,
 }
@@ -31,6 +34,7 @@ pub(crate) struct Devices {
     plic: Plic,
     clint: Clint,
     disk: Option<DiskState>,
+    network: Option<NetworkState>,
     finisher: Option<u32>,
 }
 
@@ -42,6 +46,7 @@ impl Bus {
             plic: Plic::default(),
             clint: Clint::default(),
             disk: None,
+            network: None,
             finisher: None,
         }
     }
@@ -67,14 +72,36 @@ impl Bus {
         self.disk.as_ref()
     }
 
-    /// El estado de los dispositivos: todo menos la RAM y lo que hay
-    /// en el disco.
+    pub fn insert_network(&mut self, network: Network) {
+        self.network = Some(network);
+    }
+
+    pub fn network(&self) -> Option<&Network> {
+        self.network.as_ref()
+    }
+
+    /// Mete una trama por el cable de red.
+    pub fn receive_frame(&mut self, frame: &[u8]) {
+        if let Some(network) = &mut self.network {
+            network.receive(frame, &mut self.ram, self.clint.mtime);
+            self.plic.set_level(NETWORK_SOURCE, network.interrupting());
+        }
+    }
+
+    /// Se lleva las tramas que ha mandado el programa desde la última llamada.
+    pub fn take_frames(&mut self) -> Vec<Vec<u8>> {
+        let network = self.network.as_mut();
+        network.map_or_else(Vec::new, |network| std::mem::take(&mut network.sent))
+    }
+
+    /// El estado de los dispositivos: todo menos la RAM y lo que hay en el disco.
     pub(crate) fn devices(&self) -> Devices {
         Devices {
             uart: self.uart.clone(),
             plic: self.plic.clone(),
             clint: self.clint.clone(),
             disk: self.disk.as_ref().map(|disk| disk.state.clone()),
+            network: self.network.as_ref().map(|network| network.state.clone()),
             finisher: self.finisher,
         }
     }
@@ -85,6 +112,9 @@ impl Bus {
         self.clint = devices.clint;
         if let (Some(disk), Some(state)) = (&mut self.disk, devices.disk) {
             disk.state = state;
+        }
+        if let (Some(network), Some(state)) = (&mut self.network, devices.network) {
+            network.state = state;
         }
         self.finisher = devices.finisher;
     }
@@ -143,7 +173,7 @@ impl Bus {
             }
             return Ok(u64::from(self.plic.read(offset)));
         }
-        if let Some(offset) = offset_in(address, DISK_BASE, DISK_SIZE) {
+        if let Some(offset) = offset_in(address, DISK_BASE, SLOT_SIZE) {
             if size != 4 {
                 return Err(AccessFault);
             }
@@ -152,6 +182,15 @@ impl Bus {
                 .disk
                 .as_ref()
                 .map_or(0, |disk| u64::from(disk.read(offset))));
+        }
+        if let Some(offset) = offset_in(address, NETWORK_BASE, SLOT_SIZE) {
+            // Los registros van enteros, pero la dirección se lee byte a byte.
+            if size != 4 && (size > 4 || offset < CONFIGURATION) {
+                return Err(AccessFault);
+            }
+            let network = self.network.as_ref();
+            let word = network.map_or(0, |network| u64::from(network.read(offset & !3)));
+            return Ok(word >> (8 * (offset % 4)) & u64::MAX >> (64 - 8 * size));
         }
         if offset_in(address, FINISHER_BASE, FINISHER_SIZE).is_some() {
             return Ok(0);
@@ -190,13 +229,23 @@ impl Bus {
             self.plic.write(offset, value as u32);
             return Ok(());
         }
-        if let Some(offset) = offset_in(address, DISK_BASE, DISK_SIZE) {
+        if let Some(offset) = offset_in(address, DISK_BASE, SLOT_SIZE) {
             if size != 4 {
                 return Err(AccessFault);
             }
             if let Some(disk) = &mut self.disk {
                 disk.write(offset, value as u32, &mut self.ram, self.clint.mtime);
                 self.plic.set_level(DISK_SOURCE, disk.interrupting());
+            }
+            return Ok(());
+        }
+        if let Some(offset) = offset_in(address, NETWORK_BASE, SLOT_SIZE) {
+            if size != 4 {
+                return Err(AccessFault);
+            }
+            if let Some(network) = &mut self.network {
+                network.write(offset, value as u32, &mut self.ram, self.clint.mtime);
+                self.plic.set_level(NETWORK_SOURCE, network.interrupting());
             }
             return Ok(());
         }

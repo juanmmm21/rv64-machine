@@ -9,7 +9,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use rv64_core::{
-    Disk, ElfImage, Event, Interrupt, Machine, MachineError, PowerOff, Privilege, Stop, Trap,
+    Disk, ElfImage, Event, Interrupt, Machine, MachineError, Network, PowerOff, Privilege, Stop,
+    Trap,
 };
 
 const RAM_SIZE: usize = 1 << 20;
@@ -131,6 +132,48 @@ fn saves_to_the_disk_and_reads_it_back() {
 #[test]
 fn an_empty_slot_is_not_a_disk() {
     let mut machine = machine("disk");
+    assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Failure(1)));
+}
+
+fn on_the_network(number: u8) -> Machine {
+    let mut machine = machine("network");
+    let address = [2, 0, 0, 0, 0, number];
+    machine.bus.insert_network(Network::new(address));
+    machine
+}
+
+#[test]
+fn two_machines_talk_through_a_cable() {
+    let mut machines = [on_the_network(1), on_the_network(2)];
+    // Nadie escucha todavía: lo que manda la primera se pierde, y lo repite.
+    assert_eq!(machines[0].run(BUDGET), Stop::Waiting);
+    let first = machines[0].bus.take_frames();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0][..14],
+        [255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 1, 0x88, 0xb5]
+    );
+    while machines.iter().any(|machine| machine.power_off().is_none()) {
+        for index in 0..2 {
+            let machine = &mut machines[index];
+            assert!(machine.steps() < BUDGET);
+            if machine.run(1000) == Stop::Waiting {
+                machine.skip_to_timer();
+            }
+            for frame in machine.bus.take_frames() {
+                machines[1 - index].bus.receive_frame(&frame);
+            }
+        }
+    }
+    for mut machine in machines {
+        assert_eq!(machine.power_off(), Some(PowerOff::Success));
+        assert_eq!(machine.bus.take_output(), b"hola por el cable");
+    }
+}
+
+#[test]
+fn an_empty_slot_is_not_a_network_card() {
+    let mut machine = machine("network");
     assert_eq!(machine.run(BUDGET), Stop::PoweredOff(PowerOff::Failure(1)));
 }
 

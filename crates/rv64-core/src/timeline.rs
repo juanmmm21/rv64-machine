@@ -1,7 +1,7 @@
 //! La máquina con memoria de lo que ha hecho, para volver a cualquier momento reciente.
 //!
 //! No guarda cada paso: cada cierto tiempo hace una foto de lo que ha cambiado, y apunta lo que
-//! viene de fuera, que son las teclas y los saltos del reloj. Como la máquina es determinista (ADR
+//! viene de fuera, que son las teclas, lo que llega por la red y los saltos del reloj. Como la máquina es determinista (ADR
 //! 0003), volver a un paso es recuperar la foto anterior y repetir lo que falta (ADR 0004).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,6 +21,7 @@ const CHECKPOINTS: usize = 256;
 #[derive(Clone, Debug)]
 enum External {
     Input(Vec<u8>),
+    Frame(Vec<u8>),
     Clock(u64),
 }
 
@@ -98,6 +99,17 @@ impl Timeline {
         self.add_external(External::Input(bytes.to_vec()));
     }
 
+    /// Llega una trama por la red.
+    pub fn receive_frame(&mut self, frame: &[u8]) {
+        self.add_external(External::Frame(frame.to_vec()));
+    }
+
+    /// Lo que la máquina ha mandado por la red. Lo que se repite al ir de un momento a otro no
+    /// vuelve a salir.
+    pub fn take_frames(&mut self) -> Vec<Vec<u8>> {
+        self.machine.bus.take_frames()
+    }
+
     /// Adelanta el reloj, como si la máquina hubiera dormido ese tiempo.
     pub fn advance_clock(&mut self, ticks: u64) {
         self.add_external(External::Clock(ticks));
@@ -157,6 +169,7 @@ impl Timeline {
         while self.machine.steps < step {
             self.machine.step();
         }
+        self.machine.bus.take_frames();
         self.collect_output();
     }
 
@@ -283,6 +296,7 @@ fn restore_pages(
 fn apply(machine: &mut Machine, external: &External) {
     match external {
         External::Input(bytes) => machine.bus.push_input(bytes),
+        External::Frame(frame) => machine.bus.receive_frame(frame),
         External::Clock(ticks) => {
             let mtime = &mut machine.bus.clint.mtime;
             *mtime = mtime.saturating_add(*ticks);
@@ -296,6 +310,7 @@ mod tests {
     use crate::disk::Disk;
     use crate::elf::ElfImage;
     use crate::machine::PowerOff;
+    use crate::network::Network;
 
     const RAM: usize = 1 << 20;
 
@@ -390,6 +405,36 @@ mod tests {
         timeline.base -= 1;
         timeline.go_to(moments[1].machine.steps);
         assert_same(&timeline, &moments[1]);
+    }
+
+    #[test]
+    fn the_network_goes_back_but_nothing_is_sent_twice() {
+        let mut machine = Machine::new(RAM);
+        let program = include_bytes!("../tests/programs/network.elf");
+        machine.load(&ElfImage::parse(program).unwrap()).unwrap();
+        machine.bus.insert_network(Network::new([2, 0, 0, 0, 0, 1]));
+        let mut timeline = Timeline::new(machine);
+        assert_eq!(timeline.run(100_000, |_, _| {}), Stop::Waiting);
+        assert_eq!(timeline.take_frames().len(), 1);
+        let before = timeline.clone();
+        timeline.advance_clock(100);
+        timeline.receive_frame(&[&[0; 14][..], b"eco", &[0; 43]].concat());
+        assert_eq!(
+            timeline.run(100_000, |_, _| {}),
+            Stop::PoweredOff(PowerOff::Success)
+        );
+        assert_eq!(timeline.printed(), b"eco");
+        assert_eq!(timeline.take_frames().len(), 1);
+        let after = timeline.clone();
+        timeline.go_to(before.machine.steps);
+        assert_same(&timeline, &before);
+        timeline.go_to(u64::MAX);
+        assert_same(&timeline, &after);
+        assert!(timeline.take_frames().is_empty());
+        // En otro futuro sí sale, porque no es el mismo.
+        timeline.go_to(0);
+        timeline.run(100_000, |_, _| {});
+        assert_eq!(timeline.take_frames().len(), 1);
     }
 
     #[test]
